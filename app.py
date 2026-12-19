@@ -59,7 +59,7 @@ if page == "Portfolio":
             st.markdown("#### Portfolio register")
             st.dataframe(pf[["project_id","project_name","category","department","status","manager"]], use_container_width=True, hide_index=True)
     else:
-        st.info("No projects registered yet. Add your first project in Project Repository.")
+        st.info("**Start here (3 steps)**\n\n1. Click **Project Repository** in the left menu and save your project.\n\n2. Click **Progress Monitoring**, choose the project, and upload your schedule file there (.xer or .xml).\n\n3. Come back to **Portfolio** to see progress, late and critical activities.")
     st.markdown("#### Management attention")
     st.caption("This section only flags evidence available in uploaded schedule data. It does not infer undocumented project risks.")
     attention = []
@@ -78,6 +78,7 @@ if page == "Portfolio":
 
 elif page == "Project Repository":
     st.markdown("#### Register a project")
+    st.caption("Step 1 of 2: save the project here. Step 2: upload its schedule file in **Progress Monitoring** (left menu).")
     with st.form("new_project", clear_on_submit=True):
         a,b,c = st.columns(3)
         pid = a.text_input("Project ID *")
@@ -99,7 +100,7 @@ elif page == "Project Repository":
             else:
                 try:
                     save_project(pid.strip(), name.strip(), category, owner, dept, manager, status, stage, budget or None, scope)
-                    st.success("Project record saved. Future uploads with this Project ID will update its schedule history.")
+                    st.success("Project record saved. Next: open Progress Monitoring (left menu) to upload its schedule file.")
                     st.rerun()
                 except Exception as ex:
                     st.error(f"Could not save project: {ex}")
@@ -118,16 +119,19 @@ elif page == "Project Repository":
 
 elif page == "Progress Monitoring":
     if not projects:
-        st.info("Register a project first.")
+        st.info("Register a project first. Save your project in Project Repository, then come back here to upload the schedule file.")
+        if st.button("Go to Project Repository", type="primary"):
+            st.session_state.page = "Project Repository"
+            st.rerun()
     else:
         options = {f"{p['project_id']} — {p['project_name']}":p["project_id"] for p in projects}
         selected = st.selectbox("Select project", list(options))
         project_id = options[selected]
         project = get_project(project_id)
-        st.markdown("#### Import schedule")
-        st.caption("Supported inputs: Primavera P6 XER text export and Microsoft Project XML (MSPDI). A native .mpp file is not directly parsed.")
+        st.markdown("#### Upload your schedule file")
+        st.info("**How to upload**\n\n1. Choose your project above.\n\n2. Drag your file into the box below, or click **Browse files**.\n\n3. Pick the schedule data date, then click **Analyse & save schedule**.\n\n**Accepted files:** Primavera P6 export (**.xer**) and Microsoft Project XML (**.xml**). PDF, Excel and .mpp files are not accepted yet. In P6, use File → Export → XER.")
         with st.form("upload_schedule"):
-            file = st.file_uploader("Upload schedule file", type=["xer","xml"])
+            file = st.file_uploader("Drag and drop your .xer or .xml file here", type=["xer","xml"])
             data_date = st.date_input("Schedule data date")
             note = st.text_input("Upload note / reporting period")
             go = st.form_submit_button("Analyse & save schedule", type="primary")
