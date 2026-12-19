@@ -48,17 +48,14 @@ if page == "Portfolio":
     pf = portfolio_frame()
     if not pf.empty:
         import plotly.express as px
-        left, right = st.columns([1, 1])
-        with left:
-            st.markdown("#### Portfolio status")
-            counts = pf["status"].fillna("Unknown").value_counts().rename_axis("Status").reset_index(name="Projects")
-            fig = px.pie(counts, names="Status", values="Projects", hole=.68,
-                         color_discrete_sequence=["#35C7F3","#8B7CFF","#28C997","#F4B860","#F16C83"])
-            fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(t=10,b=10,l=10,r=10), legend_title="")
-            st.plotly_chart(fig, use_container_width=True)
-        with right:
-            st.markdown("#### Portfolio register")
-            st.dataframe(pf[["project_id","project_name","category","department","status","manager"]], use_container_width=True, hide_index=True)
+        st.markdown("#### Portfolio register")
+        st.dataframe(pf[["project_id","project_name","category","department","status","manager"]], use_container_width=True, hide_index=True)
+        st.markdown("#### Portfolio status")
+        counts = pf["status"].fillna("Unknown").value_counts().rename_axis("Status").reset_index(name="Projects")
+        fig = px.pie(counts, names="Status", values="Projects", hole=.68,
+                     color_discrete_sequence=["#35C7F3","#8B7CFF","#28C997","#F4B860","#F16C83"])
+        fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(t=10,b=10,l=10,r=10), legend_title="", height=320)
+        st.plotly_chart(fig, use_container_width=True)
     else:
         st.info("**Start here (3 steps)**\n\n1. Click **Project Repository** in the left menu and save your project.\n\n2. Click **Progress Monitoring**, choose the project, and upload your schedule file there (.xer or .xml).\n\n3. Come back to **Portfolio** to see progress, late and critical activities.")
     st.markdown("#### Management attention")
