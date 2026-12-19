@@ -7,7 +7,11 @@ import pandas as pd
 import streamlit as st
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_MODEL = "openai/gpt-oss-120b"
+# If the model above is ever retired, the app asks Groq which models exist and picks the first of these.
+PREFERRED = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile",
+             "llama-3.1-8b-instant", "qwen/qwen3-32b"]
+_chosen = {}
 
 SYSTEM_PROMPT = (
     "You are a project controls assistant. Use ONLY the facts given to you. "
@@ -78,27 +82,49 @@ def build_facts(project, latest, metrics, enriched):
     }
 
 
+def _available_models(key):
+    r = requests.get("https://api.groq.com/openai/v1/models",
+                     headers={"Authorization": f"Bearer {key}"}, timeout=30)
+    if r.status_code != 200:
+        return []
+    return [m.get("id", "") for m in r.json().get("data", [])]
+
+
+def _post(key, model, facts):
+    body = {
+        "model": model,
+        "temperature": 0.2,
+        "max_completion_tokens": 2000,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "Facts from the uploaded schedule (JSON):\n" + str(facts)},
+        ],
+    }
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"   # keeps the answer fast and short
+    return requests.post(GROQ_URL,
+                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                         json=body, timeout=90)
+
+
 def summarize_schedule(project, latest, metrics, enriched):
     key = _secret("GROQ_API_KEY")
     if not key:
         raise RuntimeError("GROQ_API_KEY is missing in Streamlit Secrets.")
-    model = _secret("GROQ_MODEL", DEFAULT_MODEL)
     facts = build_facts(project, latest, metrics, enriched)
+    model = _chosen.get("model") or _secret("GROQ_MODEL", DEFAULT_MODEL)
 
-    resp = requests.post(
-        GROQ_URL,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        json={
-            "model": model,
-            "temperature": 0.2,
-            "max_tokens": 600,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": "Facts from the uploaded schedule (JSON):\n" + str(facts)},
-            ],
-        },
-        timeout=60,
-    )
+    resp = _post(key, model, facts)
+    if resp.status_code in (400, 404) and "model" in resp.text.lower():
+        available = _available_models(key)
+        pick = next((m for m in PREFERRED if m in available), None)
+        if pick and pick != model:
+            model = pick
+            resp = _post(key, model, facts)
     if resp.status_code != 200:
         raise RuntimeError(f"Groq returned {resp.status_code}: {resp.text[:300]}")
-    return resp.json()["choices"][0]["message"]["content"].strip()
+    _chosen["model"] = model
+    text = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+    if not text:
+        raise RuntimeError("Groq returned an empty answer. Please click the button again.")
+    return text
