@@ -1,129 +1,258 @@
-import sqlite3, json
+"""ProjectIQ database layer - Supabase (PostgreSQL) version.
+
+Same function names as the old SQLite version, so app.py does not need to change.
+Needs two secrets: SUPABASE_URL and SUPABASE_KEY.
+"""
+import os
+import json
+import base64
 from datetime import datetime
+from functools import lru_cache
+
+import numpy as np
 import pandas as pd
-from pathlib import Path
+import streamlit as st
+from supabase import create_client
 
-DB_PATH = Path(__file__).resolve().parent.parent / "projectiq.db"
+PAGE = 1000   # Supabase returns max 1000 rows per request, so we read in pages
+CHUNK = 500   # how many activity rows we send per insert
 
-def conn():
-    c = sqlite3.connect(DB_PATH, check_same_thread=False)
-    c.row_factory = sqlite3.Row
-    return c
+
+# ---------- connection ----------
+
+def _secret(name):
+    try:
+        value = st.secrets[name]
+    except Exception:
+        value = os.environ.get(name)
+    return str(value).strip().strip('"').strip("'") if value else None
+
+
+@lru_cache(maxsize=1)
+def client():
+    url = _secret("SUPABASE_URL")
+    key = _secret("SUPABASE_KEY")
+    if not url or not key:
+        raise RuntimeError("SUPABASE_URL or SUPABASE_KEY is missing in secrets.")
+    url = url.rstrip("/")
+    if not url.startswith("https://") or not url.endswith(".supabase.co"):
+        raise RuntimeError("SUPABASE_URL must look like https://xxxx.supabase.co (nothing after .co).")
+    return create_client(url, key)
+
 
 def init_db():
-    with conn() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS projects(
-          project_id TEXT PRIMARY KEY, project_name TEXT NOT NULL, category TEXT, owner TEXT,
-          department TEXT, manager TEXT, status TEXT, stage TEXT, budget REAL, scope TEXT,
-          created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS uploads(
-          upload_id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL,
-          filename TEXT, source_type TEXT, file_blob BLOB, data_date TEXT, note TEXT,
-          metadata TEXT, uploaded_at TEXT NOT NULL,
-          FOREIGN KEY(project_id) REFERENCES projects(project_id));
-        CREATE TABLE IF NOT EXISTS activities(
-          row_id INTEGER PRIMARY KEY AUTOINCREMENT, upload_id INTEGER NOT NULL, project_id TEXT NOT NULL,
-          activity_id TEXT, wbs TEXT, activity_name TEXT, status TEXT, start TEXT, finish TEXT,
-          actual_start TEXT, actual_finish TEXT, baseline_start TEXT, baseline_finish TEXT,
-          original_duration REAL, remaining_duration REAL, duration_pct REAL, physical_pct REAL,
-          planned_pct REAL, total_float_days REAL, is_critical INTEGER, resource_name TEXT,
-          raw_json TEXT, FOREIGN KEY(upload_id) REFERENCES uploads(upload_id));
-        CREATE TABLE IF NOT EXISTS risks(
-          risk_id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT, title TEXT, description TEXT,
-          kind TEXT, impact TEXT, probability TEXT, owner TEXT, mitigation TEXT, target_date TEXT,
-          status TEXT, created_at TEXT);
-        CREATE TABLE IF NOT EXISTS lessons(
-          lesson_id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT, category TEXT, issue TEXT,
-          root_cause TEXT, impact TEXT, corrective_action TEXT, recommendation TEXT, evidence TEXT,
-          created_at TEXT);
-        """)
-        c.commit()
+    """Checks the Supabase connection. Tables are created once with the SQL script."""
+    try:
+        client().table("projects").select("project_id").limit(1).execute()
+    except Exception as e:
+        st.error(
+            "Cannot connect to Supabase. Check SUPABASE_URL and SUPABASE_KEY in Secrets, "
+            "and make sure the tables were created.\n\nDetails: " + str(e)
+        )
+        st.stop()
 
-def save_project(pid,name,category,owner,dept,manager,status,stage,budget,scope):
-    now=datetime.utcnow().isoformat(timespec="seconds")
-    with conn() as c:
-        c.execute("""INSERT INTO projects VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(project_id) DO UPDATE SET project_name=excluded.project_name,category=excluded.category,
-        owner=excluded.owner,department=excluded.department,manager=excluded.manager,status=excluded.status,
-        stage=excluded.stage,budget=excluded.budget,scope=excluded.scope,updated_at=excluded.updated_at""",
-        (pid,name,category,owner,dept,manager,status,stage,budget,scope,now,now))
-        c.commit()
+
+# ---------- helpers ----------
+
+def _now():
+    return datetime.utcnow().isoformat(timespec="seconds")
+
+
+def _clean(v):
+    """Turns pandas/numpy values into plain Python values that JSON accepts."""
+    if v is None:
+        return None
+    if isinstance(v, (bool, np.bool_)):
+        return bool(v)
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, (float, np.floating)):
+        return None if (np.isnan(v) or np.isinf(v)) else float(v)
+    if isinstance(v, (str, int)):
+        return v
+    try:
+        if not isinstance(v, (list, dict, tuple, set)) and pd.isna(v):
+            return None
+    except Exception:
+        pass
+    if isinstance(v, (pd.Timestamp, datetime)):
+        return v.isoformat()
+    return str(v)
+
+
+def _fetch_all(make_query):
+    """Reads every row, page by page. make_query() must return a fresh ordered query."""
+    rows, start = [], 0
+    while True:
+        data = make_query().range(start, start + PAGE - 1).execute().data or []
+        rows += data
+        if len(data) < PAGE:
+            break
+        start += PAGE
+    return rows
+
+
+# ---------- projects ----------
+
+def save_project(pid, name, category, owner, dept, manager, status, stage, budget, scope):
+    now = _now()
+    fields = {
+        "project_name": name, "category": category, "owner": owner, "department": dept,
+        "manager": manager, "status": status, "stage": stage,
+        "budget": _clean(budget), "scope": scope, "updated_at": now,
+    }
+    existing = get_project(pid)
+    if existing:
+        client().table("projects").update(fields).eq("project_id", pid).execute()
+    else:
+        client().table("projects").insert({"project_id": pid, "created_at": now, **fields}).execute()
+
 
 def list_projects():
-    with conn() as c: return [dict(x) for x in c.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()]
+    return _fetch_all(lambda: client().table("projects").select("*").order("updated_at", desc=True))
+
 
 def get_project(pid):
-    with conn() as c:
-        r=c.execute("SELECT * FROM projects WHERE project_id=?",(pid,)).fetchone()
-        return dict(r) if r else None
+    data = client().table("projects").select("*").eq("project_id", pid).limit(1).execute().data
+    return data[0] if data else None
 
-def save_upload(pid,filename,blob,data_date,note,meta,df):
-    with conn() as c:
-        cur=c.execute("INSERT INTO uploads(project_id,filename,source_type,file_blob,data_date,note,metadata,uploaded_at) VALUES(?,?,?,?,?,?,?,?)",
-          (pid,filename,meta.get("source_type"),sqlite3.Binary(blob),data_date,note,json.dumps(meta),datetime.utcnow().isoformat(timespec="seconds")))
-        uid=cur.lastrowid
-        for _,r in df.iterrows():
-            values=[]
-            for k in ["activity_id","wbs","activity_name","status","start","finish","actual_start","actual_finish","baseline_start","baseline_finish","original_duration","remaining_duration","duration_pct","physical_pct","planned_pct","total_float_days","is_critical","resource_name"]:
-                v=r.get(k)
-                if pd.isna(v): v=None
-                if k=="is_critical" and v is not None: v=int(bool(v))
-                values.append(v)
-            c.execute("""INSERT INTO activities(upload_id,project_id,activity_id,wbs,activity_name,status,start,finish,actual_start,actual_finish,baseline_start,baseline_finish,original_duration,remaining_duration,duration_pct,physical_pct,planned_pct,total_float_days,is_critical,resource_name,raw_json)
-              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-              (uid,pid,*values,json.dumps(r.to_dict(),default=str)))
-        c.commit()
+
+# ---------- uploads and activities ----------
+
+ACTIVITY_FIELDS = [
+    "activity_id", "wbs", "activity_name", "status", "start", "finish", "actual_start",
+    "actual_finish", "baseline_start", "baseline_finish", "original_duration",
+    "remaining_duration", "duration_pct", "physical_pct", "planned_pct",
+    "total_float_days", "is_critical", "resource_name",
+]
+
+
+def save_upload(pid, filename, blob, data_date, note, meta, df):
+    res = client().table("uploads").insert({
+        "project_id": pid,
+        "filename": filename,
+        "source_type": meta.get("source_type"),
+        "file_b64": base64.b64encode(blob).decode("ascii"),
+        "data_date": data_date,
+        "note": note,
+        "metadata": json.dumps(meta, default=str),
+        "uploaded_at": _now(),
+    }).execute()
+    uid = res.data[0]["upload_id"]
+
+    try:
+        batch = []
+        for _, r in df.iterrows():
+            row = {"upload_id": uid, "project_id": pid}
+            for k in ACTIVITY_FIELDS:
+                v = _clean(r.get(k))
+                if k == "is_critical" and v is not None:
+                    v = int(bool(v))
+                row[k] = v
+            row["raw_json"] = json.dumps(r.to_dict(), default=str)
+            batch.append(row)
+            if len(batch) >= CHUNK:
+                client().table("activities").insert(batch).execute()
+                batch = []
+        if batch:
+            client().table("activities").insert(batch).execute()
+    except Exception:
+        # do not leave a half-saved upload behind
+        client().table("activities").delete().eq("upload_id", uid).execute()
+        client().table("uploads").delete().eq("upload_id", uid).execute()
+        raise
     return uid
 
-def latest_upload(pid):
-    with conn() as c:
-        r=c.execute("SELECT upload_id,filename,source_type,data_date,note,uploaded_at FROM uploads WHERE project_id=? ORDER BY upload_id DESC LIMIT 1",(pid,)).fetchone()
-        return dict(r) if r else None
 
-def load_activities(pid,uid=None):
-    with conn() as c:
-        if uid is None:
-            r=c.execute("SELECT upload_id FROM uploads WHERE project_id=? ORDER BY upload_id DESC LIMIT 1",(pid,)).fetchone()
-            if not r: return pd.DataFrame()
-            uid=r["upload_id"]
-        rows=c.execute("SELECT * FROM activities WHERE project_id=? AND upload_id=?",(pid,uid)).fetchall()
-    if not rows: return pd.DataFrame()
-    df=pd.DataFrame([dict(x) for x in rows])
+def latest_upload(pid):
+    data = (client().table("uploads")
+            .select("upload_id,filename,source_type,data_date,note,uploaded_at")
+            .eq("project_id", pid).order("upload_id", desc=True).limit(1).execute().data)
+    return data[0] if data else None
+
+
+def load_activities(pid, uid=None):
+    if uid is None:
+        last = latest_upload(pid)
+        if not last:
+            return pd.DataFrame()
+        uid = last["upload_id"]
+    rows = _fetch_all(lambda: client().table("activities").select("*")
+                      .eq("project_id", pid).eq("upload_id", uid).order("row_id"))
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
     if "raw_json" in df:
-        raw=df["raw_json"].apply(lambda x: json.loads(x) if x else {})
-        extras=pd.json_normalize(raw)
+        raw = df["raw_json"].apply(lambda x: json.loads(x) if x else {})
+        extras = pd.json_normalize(raw)
         for col in extras:
-            if col not in df: df[col]=extras[col]
+            if col not in df:
+                df[col] = extras[col]
     return df
 
-def add_risk(pid,title,desc,kind,impact,prob,owner,mitigation,due,status):
-    with conn() as c:
-        c.execute("INSERT INTO risks(project_id,title,description,kind,impact,probability,owner,mitigation,target_date,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        (pid,title,desc,kind,impact,prob,owner,mitigation,due,status,datetime.utcnow().isoformat(timespec="seconds")))
-        c.commit()
-
-def list_risks():
-    with conn() as c: return [dict(x) for x in c.execute("SELECT r.*,p.project_name FROM risks r LEFT JOIN projects p ON p.project_id=r.project_id ORDER BY r.risk_id DESC").fetchall()]
-
-def add_lesson(pid,category,issue,cause,impact,action,recommendation,evidence):
-    with conn() as c:
-        c.execute("INSERT INTO lessons(project_id,category,issue,root_cause,impact,corrective_action,recommendation,evidence,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-        (pid,category,issue,cause,impact,action,recommendation,evidence,datetime.utcnow().isoformat(timespec="seconds")))
-        c.commit()
-
-def list_lessons():
-    with conn() as c: return [dict(x) for x in c.execute("SELECT l.*,p.project_name FROM lessons l LEFT JOIN projects p ON p.project_id=l.project_id ORDER BY l.lesson_id DESC").fetchall()]
-
-def portfolio_summary():
-    ps=list_projects()
-    statuses=[(p.get("status") or "").lower() for p in ps]
-    return {"total":len(ps),"ongoing":sum(x=="ongoing" for x in statuses),
-            "completed":sum(x=="completed" for x in statuses),
-            "not_started":sum(x=="not started" for x in statuses)}
-
-def portfolio_frame():
-    return pd.DataFrame([{"project_id":p["project_id"],"project_name":p["project_name"],"category":p["category"],"department":p["department"],"status":p["status"],"manager":p["manager"]} for p in list_projects()])
 
 def upload_history():
-    with conn() as c: return [dict(x) for x in c.execute("SELECT upload_id,project_id,filename,source_type,data_date,note,uploaded_at FROM uploads ORDER BY upload_id DESC").fetchall()]
+    return _fetch_all(lambda: client().table("uploads")
+                      .select("upload_id,project_id,filename,source_type,data_date,note,uploaded_at")
+                      .order("upload_id", desc=True))
+
+
+# ---------- risks ----------
+
+def _project_names():
+    return {p["project_id"]: p["project_name"] for p in list_projects()}
+
+
+def add_risk(pid, title, desc, kind, impact, prob, owner, mitigation, due, status):
+    client().table("risks").insert({
+        "project_id": pid, "title": title, "description": desc, "kind": kind,
+        "impact": impact, "probability": prob, "owner": owner, "mitigation": mitigation,
+        "target_date": due, "status": status, "created_at": _now(),
+    }).execute()
+
+
+def list_risks():
+    rows = _fetch_all(lambda: client().table("risks").select("*").order("risk_id", desc=True))
+    names = _project_names()
+    for r in rows:
+        r["project_name"] = names.get(r.get("project_id"))
+    return rows
+
+
+# ---------- lessons ----------
+
+def add_lesson(pid, category, issue, cause, impact, action, recommendation, evidence):
+    client().table("lessons").insert({
+        "project_id": pid, "category": category, "issue": issue, "root_cause": cause,
+        "impact": impact, "corrective_action": action, "recommendation": recommendation,
+        "evidence": evidence, "created_at": _now(),
+    }).execute()
+
+
+def list_lessons():
+    rows = _fetch_all(lambda: client().table("lessons").select("*").order("lesson_id", desc=True))
+    names = _project_names()
+    for r in rows:
+        r["project_name"] = names.get(r.get("project_id"))
+    return rows
+
+
+# ---------- summaries ----------
+
+def portfolio_summary():
+    ps = list_projects()
+    statuses = [(p.get("status") or "").lower() for p in ps]
+    return {
+        "total": len(ps),
+        "ongoing": sum(x == "ongoing" for x in statuses),
+        "completed": sum(x == "completed" for x in statuses),
+        "not_started": sum(x == "not started" for x in statuses),
+    }
+
+
+def portfolio_frame():
+    return pd.DataFrame([{
+        "project_id": p["project_id"], "project_name": p["project_name"],
+        "category": p["category"], "department": p["department"],
+        "status": p["status"], "manager": p["manager"],
+    } for p in list_projects()])
