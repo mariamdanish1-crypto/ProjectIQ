@@ -57,6 +57,7 @@ if page == "Portfolio":
             "5. Progress, late and critical activities show in **Progress Monitoring**. Click **Generate AI summary** for a short written summary. This Portfolio page shows all your projects together.\n\n"
             "*Each project needs its own Project ID. Using the same ID again updates that project. Uploading a new schedule for the same project keeps the old ones in its history.*"
         )
+    pf = portfolio_frame(projects)
     if not pf.empty:
         import plotly.express as px
         st.markdown("#### Portfolio register")
@@ -271,10 +272,10 @@ elif page == "Reports & Data":
     st.markdown("---")
     st.markdown("#### Data governance")
     st.info("Each uploaded schedule is retained as a separate version with its original file bytes, filename, data date and parsed activity records. Re-uploading a schedule does not create a new project when the same Project ID is selected.")
-    st.markdown("""
+    st.markdown('''
     **Current import boundaries**
     - P6: XER text exports. XML exports are not yet supported.
     - Microsoft Project: XML / MSPDI exports. Native MPP files require conversion to XML first.
     - Schedule calculations depend on fields present in the source file.
     - Full CPM recalculation, resource loading, cost performance (EV/PV/AC), and automatic AI document extraction are planned extensions, not claimed as implemented.
-    """)
+    ''')
