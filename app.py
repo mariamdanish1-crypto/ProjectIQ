@@ -57,7 +57,11 @@ if page == "Portfolio":
             "5. Progress, late and critical activities show in **Progress Monitoring**. Click **Generate AI summary** for a short written summary. This Portfolio page shows all your projects together.\n\n"
             "*Each project needs its own Project ID. Using the same ID again updates that project. Uploading a new schedule for the same project keeps the old ones in its history.*"
         )
-    pf = portfolio_frame(projects)
+    import pandas as pd
+    pf = pd.DataFrame(projects)
+    for _col in ["project_id","project_name","category","department","status","manager"]:
+        if _col not in pf.columns:
+            pf[_col] = None
     if not pf.empty:
         import plotly.express as px
         st.markdown("#### Portfolio register")
