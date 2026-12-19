@@ -16,7 +16,7 @@ def apply_theme():
     div.stButton > button { border-radius:9px; border:1px solid var(--line); }
     [data-testid="stDataFrame"], [data-testid="stTable"] { border:1px solid var(--line); border-radius:12px; overflow:hidden; }
     [data-testid="stExpander"] { background:rgba(17,28,47,.72); border:1px solid var(--line); border-radius:12px; }
-    .block-container { padding-top:2.1rem; max-width:1600px; }
+    .block-container { padding-top:4.5rem; max-width:1600px; }
     hr { border-color:var(--line); }
     .iq-eyebrow { color:#43C8F2; font-size:.72rem; font-weight:700; letter-spacing:.20em; margin-bottom:4px; }
     .iq-subtitle { color:#91A5BE; margin-top:-7px; margin-bottom:24px; }
