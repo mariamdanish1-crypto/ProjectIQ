@@ -6,6 +6,7 @@ Needs two secrets: SUPABASE_URL and SUPABASE_KEY.
 import os
 import json
 import base64
+import zlib
 from datetime import datetime
 from functools import lru_cache
 
@@ -15,7 +16,7 @@ import streamlit as st
 from supabase import create_client
 
 PAGE = 1000   # Supabase returns max 1000 rows per request, so we read in pages
-CHUNK = 500   # how many activity rows we send per insert
+CHUNK = 100   # how many activity rows we send per insert (small = safer)
 
 
 # ---------- connection ----------
@@ -132,7 +133,7 @@ def save_upload(pid, filename, blob, data_date, note, meta, df):
         "project_id": pid,
         "filename": filename,
         "source_type": meta.get("source_type"),
-        "file_b64": base64.b64encode(blob).decode("ascii"),
+        "file_b64": base64.b64encode(zlib.compress(blob, 9)).decode("ascii"),  # compressed copy of the original file
         "data_date": data_date,
         "note": note,
         "metadata": json.dumps(meta, default=str),
@@ -158,8 +159,10 @@ def save_upload(pid, filename, blob, data_date, note, meta, df):
             client().table("activities").insert(batch).execute()
     except Exception:
         # do not leave a half-saved upload behind
-        client().table("activities").delete().eq("upload_id", uid).execute()
-        client().table("uploads").delete().eq("upload_id", uid).execute()
+        try:
+            client().table("uploads").delete().eq("upload_id", uid).execute()  # activities are removed with it
+        except Exception:
+            pass
         raise
     return uid
 
