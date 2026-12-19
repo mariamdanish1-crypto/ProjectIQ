@@ -45,7 +45,18 @@ if page == "Portfolio":
     kpi(c[2], "COMPLETED", summary["completed"], "Closed projects")
     kpi(c[3], "NOT STARTED", summary["not_started"], "Awaiting commencement")
     st.markdown("")
-    pf = portfolio_frame()
+    with st.expander("How to use ProjectIQ: add a project and upload a schedule", expanded=not projects):
+        st.markdown(
+            "**To add a new project**\n\n"
+            "1. Click **Project Repository** in the left menu.\n\n"
+            "2. Type a **new Project ID** (for example PRJ-02) and the **Project name**, then click **Save project record**.\n\n"
+            "**To upload its schedule**\n\n"
+            "3. Click **Progress Monitoring**, choose the project, and drag your **.xer** or **.xml** file into the upload box.\n\n"
+            "4. Pick the schedule **data date**, then click **Analyse & save schedule**.\n\n"
+            "**To see the results**\n\n"
+            "5. Progress, late and critical activities show in **Progress Monitoring**. Click **Generate AI summary** for a short written summary. This Portfolio page shows all your projects together.\n\n"
+            "*Each project needs its own Project ID. Using the same ID again updates that project. Uploading a new schedule for the same project keeps the old ones in its history.*"
+        )
     if not pf.empty:
         import plotly.express as px
         st.markdown("#### Portfolio register")
@@ -57,7 +68,7 @@ if page == "Portfolio":
         fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(t=10,b=10,l=10,r=10), legend_title="", height=320)
         st.plotly_chart(fig, use_container_width=True)
     else:
-        st.info("**Start here (3 steps)**\n\n1. Click **Project Repository** in the left menu and save your project.\n\n2. Click **Progress Monitoring**, choose the project, and upload your schedule file there (.xer or .xml).\n\n3. Come back to **Portfolio** to see progress, late and critical activities.")
+        st.info("No projects registered yet. Follow the steps above to add your first project.")
     st.markdown("#### Management attention")
     st.caption("This section only flags evidence available in uploaded schedule data. It does not infer undocumented project risks.")
     attention = []
