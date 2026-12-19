@@ -1,72 +1,114 @@
-# P6 Progress Dashboard
+# ProjectIQ — Integrated Project Intelligence & Controls Platform
 
-Streamlit dashboard for Primavera P6 exports (Excel, CSV, XER, XML) with:
+A modular Streamlit starter platform for project repository management, portfolio visibility, schedule imports, progress analysis, risk/issues, lessons learned and Excel reporting.
 
-- **Responsive layout** and a cleaner look (KPI cards, RAG status, consistent chart colours)
-- **History**: every upload can be saved as a *snapshot*; trend, compare, activity history, portfolio of all projects
-- **AI assistant** (Groq): executive summary and chat about the loaded schedule
-- Honest by design: panels whose data is missing in the file are flagged, never faked
+## 1. Features in this starter
 
-## 1. Run it on your computer
+- Permanent project register keyed by a unique Project ID.
+- SQLite database with project records, schedule upload versions, parsed activities, risks and lessons.
+- Original uploaded schedule bytes retained in the database for traceability.
+- Primavera P6 **XER** import (common TASK and PROJWBS fields).
+- Microsoft Project **XML / MSPDI** import.
+- Latest schedule activity register and CSV export.
+- Weighted progress calculation using original/target activity duration where available.
+- Physical % complete preferred; duration % complete used as fallback.
+- Planned progress calculated only when baseline dates exist.
+- Late activity flags and source-based criticality indicators.
+- Excel workbook export for project register, upload history, risks, lessons and latest activity lists.
+- Premium dark technology-inspired dashboard theme.
+
+## 2. Run locally
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate          # Windows   (Mac/Linux: source .venv/bin/activate)
+# Windows:
+.venv\Scripts\activate
+# macOS/Linux:
+source .venv/bin/activate
+
 pip install -r requirements.txt
-python make_sample_data.py      # optional: makes two sample Excel files to test with
 streamlit run app.py
 ```
 
-Without any setup, history is saved in a local file `p6_history.db` (SQLite) and the AI page asks for a key.
+## 3. Deploy on Streamlit Community Cloud
 
-## 2. Add your Groq key (AI features)
+1. Create a GitHub repository and upload all files in this folder.
+2. In Streamlit Community Cloud, choose **New app**.
+3. Select your repository, branch and `app.py`.
+4. Deploy.
 
-1. Create a key at <https://console.groq.com/keys>.
-2. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and paste the key into `GROQ_API_KEY`.
-3. Restart the app. Open the **AI Assistant** page.
+**Important persistence warning:** Streamlit Community Cloud local disk is not a permanent database. The SQLite database may be lost when the app is restarted/redeployed. For production or shared organizational use, migrate the database to managed PostgreSQL (for example Supabase) and use object storage for original files/backups. Do not rely on local SQLite as the only copy of project records.
 
-The free tier has per-minute token limits. If you see a rate-limit message, switch to `llama-3.1-8b-instant` in the Model box.
-Only a small summary (headline numbers, worst groups, top delayed/critical activities) is sent to Groq, never the full file.
-Activity *names* are not sent unless you switch that on. Click "See exactly what is sent" to check.
+## 4. Schedule file requirements
 
-## 3. Add Supabase (history that survives restarts)
+### Primavera P6
+Export a P6 **XER** file from Primavera P6. This parser currently maps common fields from TASK and PROJWBS tables. P6 XML is not supported in this starter.
 
-1. Create a project at <https://supabase.com>.
-2. SQL Editor: paste and run `schema.sql` (recommended; it also turns on Row Level Security).
-3. Project Settings > Database > Connection string > **Session pooler**. Copy it.
-4. Put it in `secrets.toml` as `DATABASE_URL`. Replace `[YOUR-PASSWORD]` with your database password.
-5. Restart. The sidebar will say *History: Supabase / Postgres*.
+### Microsoft Project
+Save/export the schedule as **XML** (Microsoft Project XML / MSPDI). Native `.mpp` files are not parsed directly; export to XML first.
 
-Notes: free Supabase projects pause after a period of inactivity (restore them with one click in the dashboard).
-The password is stored only in `secrets.toml`; never commit that file.
+## 5. Calculation methodology and limitations
 
-## 4. Deploy on Streamlit Community Cloud
+### Actual progress
+- Uses Physical % Complete if present for an activity.
+- Otherwise uses Duration % Complete.
+- Weights activity percentages by original/target duration when available.
+- If no positive duration weights exist, equal weights are used and should be treated as a fallback, not an earned-value metric.
+- Summary/WBS tasks may be included in some exports. Review the imported activity list and exclude summary rows before relying on overall progress. A production parser should identify and remove summary tasks and prevent double counting.
 
-1. Push this folder to a **private** GitHub repo (`.gitignore` already keeps your secrets out).
-2. On <https://share.streamlit.io> create an app from the repo, main file `app.py`.
-3. App settings > Secrets: paste the contents of your `secrets.toml`.
-4. Set `APP_PASSWORD` so only people with the password can open it. Schedule and cost data is confidential.
+### Planned progress
+- Linear time-phased calculation between baseline start and baseline finish, evaluated at the selected data date.
+- Weighted by original/target duration.
+- This is a simple planned-progress proxy, not a P6 time-phased baseline spread or resource/cost-loaded planned value curve.
+- P6 XER target dates are mapped as baseline date proxies in this starter. Verify that target dates correspond to the approved baseline in your export/configuration.
 
-## 5. How to use
+### Forecast finish
+- The displayed date is the latest current finish date among activities not recorded as 100% complete.
+- It is a schedule-date indicator, **not** a logic-driven CPM forecast.
+- No automatic duration recalculation, calendars, constraints, relationship network, lag, resource levelling or longest-path recalculation is performed.
 
-1. Upload a P6 export. Check the **Data date** (XER and XML supply it; Excel/CSV do not, so set it).
-2. Check the **Project name**, then press **Save to history**. Do this for each reporting period.
-3. Pages: **Overview**, **Progress** (group-wise and S-curve), **Schedule** (critical, delayed, look-ahead, health, change since last snapshot), **Cost & Resources** (EVM), **History**, **AI Assistant**, **Data**.
-4. Sidebar > *Saved snapshot* opens any past period without re-uploading.
+### Criticality and delays
+- Late activity means current finish date is earlier than the data date while reported progress is below 100%.
+- Criticality uses the imported critical flag or non-positive total float where available.
+- Near-critical thresholds are not configured in this starter.
 
-## What is calculated
+### Not yet implemented
+- Full P6/MS Project predecessor network and CPM/longest-path calculation.
+- Full resource assignments and resource consumption analysis.
+- Earned Value (PV, EV, AC), CPI/SPI and cost forecasting.
+- P6 XML and direct MPP binary parsing.
+- Automated document OCR/AI extraction and source-cited lesson mining.
+- Similarity-based recurring issue detection with human validation.
+- User authentication, roles, audit trail, multi-user concurrency and automated backups.
+- PostgreSQL/object storage production persistence.
 
-- **Actual %** = sum(weight × % complete) / sum(weight). Weight = Budgeted Units, else Original Duration, else equal.
-- **% complete type**: Physical, else Duration, else Units. XER files use each activity's own P6 type. Falls back to status only if the file has no % field.
-- **Planned %** = linear time-elapsed between baseline start and finish at the data date (an approximation; milestones are 0 or 100).
-- Planned and Actual are always compared **on the same activities**.
-- Level-of-effort and WBS-summary activities are excluded. "Delayed" and "Critical" count only open (not completed) activities.
-- XER durations and float are converted to days using each activity's calendar.
-- **EVM** uses cost if present, else units (then CPI is shown as "Productivity").
+The application deliberately avoids inventing missing data or automatically labelling issues as recurring.
 
-## Known limits
+## 6. Suggested production architecture
 
-- Baseline: XER "target" dates are used as the baseline. If your P6 project has a separate assigned baseline, export it into the Baseline columns (Excel).
-- For activities with several resources, only the main resource (largest budget) is used for resource-wise progress.
-- Logic checks (open ends, lags, relationship types) need the XER `TASKPRED` table and are not included yet.
-- Comparing snapshots relies on stable Activity IDs. Save a note in *Baseline label* when the schedule is re-baselined.
+- Streamlit presentation layer.
+- PostgreSQL database for durable records and audit history.
+- Object storage for source schedules, reports and closeout documents.
+- Separate parsers for P6 XER, P6 XML and MS Project XML.
+- Canonical activity model with source-system metadata.
+- Versioned schedule snapshots and calculation-run records.
+- Calculation engine with documented methodology and test cases.
+- Evidence-linked lessons and recommendations with human approval.
+- Role-based access, backups, retention policy and audit log.
+
+## 7. Repository structure
+
+```text
+ProjectIQ/
+├── app.py
+├── requirements.txt
+├── README.md
+├── .gitignore
+└── projectiq/
+    ├── __init__.py
+    ├── analytics.py
+    ├── database.py
+    ├── parsers.py
+    ├── reports.py
+    └── ui.py
+```
