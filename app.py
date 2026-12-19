@@ -1,336 +1,540 @@
-"""
-Primavera P6 Project Progress Dashboard (Streamlit)
-Upload: Excel / CSV activities export, XER, or P6 XML.
-No data is fabricated: panels whose source fields are absent are flagged.
-Weighted progress: weight = Budgeted Units, else Original Duration.
-Actual % = sum(weight * Physical % Complete) / sum(weight)
-Planned % at data date = weighted baseline time-elapsed proportion.
-"""
-import io, re, zipfile
-import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+"""P6 Progress Dashboard.  Run:  streamlit run app.py"""
+import hashlib
+import hmac
+import io
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="P6 Project Progress Dashboard", layout="wide")
+from core import ai, db, metrics, parsers, ui
 
-# ---------- column normalisation ----------
-ALIASES = {
-    "activity_id": ["activity id", "task_code", "id"],
-    "activity_name": ["activity name", "task_name", "name"],
-    "wbs": ["wbs", "wbs name", "wbs_code"],
-    "sub_wbs": ["sub-wbs", "sub wbs"],
-    "activity_code": ["activity code", "activity codes"],
-    "discipline": ["discipline"],
-    "resource": ["resource", "resource name", "resources"],
-    "status": ["activity status", "status", "status_code"],
-    "original_duration": ["original duration", "target_drtn_hr_cnt", "original_duration"],
-    "remaining_duration": ["remaining duration", "remain_drtn_hr_cnt"],
-    "baseline_start": ["baseline start", "bl start", "target_start_date"],
-    "baseline_finish": ["baseline finish", "bl finish", "target_end_date"],
-    "actual_start": ["actual start", "act_start_date"],
-    "actual_finish": ["actual finish", "act_end_date"],
-    "start": ["start", "early_start_date", "restart_date"],
-    "finish": ["finish", "early_end_date", "reend_date"],
-    "physical_pct": ["physical % complete", "physical percent complete", "phys_complete_pct"],
-    "duration_pct": ["duration % complete", "duration percent complete"],
-    "units_pct": ["units % complete", "units percent complete"],
-    "budgeted_units": ["budgeted units", "budgeted labor units", "target_qty"],
-    "actual_units": ["actual units", "actual labor units", "act_qty"],
-    "remaining_units": ["remaining units", "remain_qty"],
-    "total_float": ["total float", "total_float_hr_cnt"],
-    "budgeted_cost": ["budgeted total cost", "target_cost"],
-    "actual_cost": ["actual total cost", "act_cost"],
-}
+st.set_page_config(page_title="P6 Progress Dashboard", page_icon="📊", layout="wide")
+ui.inject_css()
 
-def normalise(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    lower = {str(c).strip().lower(): c for c in df.columns}
-    out = pd.DataFrame(index=df.index)
-    for field, names in ALIASES.items():
-        for n in names:
-            if n in lower:
-                out[field] = df[lower[n]]
-                break
-    for c in df.columns:  # keep everything else untouched
-        if c not in out.columns:
-            out[c] = df[c]
-    return out
-
-def to_num(s):
-    return pd.to_numeric(pd.Series(s).astype(str).str.replace(r"[^0-9.\-]", "", regex=True),
-                         errors="coerce") if s is not None else pd.Series(dtype=float)
-
-def prepare(df: pd.DataFrame) -> pd.DataFrame:
-    df = normalise(df)
-    for c in ["baseline_start","baseline_finish","actual_start","actual_finish","start","finish"]:
-        if c in df: df[c] = pd.to_datetime(df[c], errors="coerce")
-    for c in ["original_duration","remaining_duration","budgeted_units","actual_units",
-              "remaining_units","total_float","budgeted_cost","actual_cost"]:
-        if c in df: df[c] = to_num(df[c])
-    # P6 stores durations/float in hours in XER/XML; convert if implausibly large
-    for c in ["original_duration","remaining_duration","total_float"]:
-        if c in df and df[c].abs().median() > 200:
-            df[c] = df[c] / 8.0
-    # progress metric: prefer Physical, then Duration, then Units
-    df["pct_metric"] = "Unavailable"
-    df["actual_pct"] = np.nan
-    for col, label in [("physical_pct","Physical % Complete"),
-                       ("duration_pct","Duration % Complete"),
-                       ("units_pct","Units % Complete")]:
-        if col in df and df[col].notna().any():
-            v = to_num(df[col])
-            if v.max() <= 1.5: v = v * 100
-            df["actual_pct"], df["pct_metric"] = v, label
-            break
-    if df["actual_pct"].isna().all() and "status" in df:
-        df["actual_pct"] = np.where(df["status"].astype(str).str.contains("Complete|TK_Complete", case=False), 100, 0)
-        df["pct_metric"] = "Derived from Status (no % field in file)"
-    # weight
-    df["weight"] = np.nan; df["weight_basis"] = "Equal (no units/duration)"
-    if "budgeted_units" in df and (df["budgeted_units"] > 0).any():
-        df["weight"], df["weight_basis"] = df["budgeted_units"], "Budgeted Units"
-    elif "original_duration" in df and (df["original_duration"] > 0).any():
-        df["weight"], df["weight_basis"] = df["original_duration"], "Original Duration"
-    df["weight"] = df["weight"].fillna(0)
-    if df["weight"].sum() == 0: df["weight"] = 1.0
-    # status buckets
-    s = df.get("status", pd.Series("", index=df.index)).astype(str)
-    df["status_bucket"] = np.select(
-        [s.str.contains("Complete|TK_Complete", case=False) | (df["actual_pct"] >= 100),
-         s.str.contains("Progress|TK_Active", case=False) | ((df["actual_pct"] > 0) & (df["actual_pct"] < 100))],
-        ["Completed", "In Progress"], default="Not Started")
-    df["forecast_finish"] = df.get("finish", df.get("baseline_finish"))
-    df["finish_variance_days"] = (df["forecast_finish"] - df["baseline_finish"]).dt.days \
-        if "baseline_finish" in df else np.nan
-    df["delayed"] = df["finish_variance_days"] > 0
-    df["critical"] = df["total_float"] <= 0 if "total_float" in df else False
-    return df
-
-def planned_pct(df, data_date):
-    if "baseline_start" not in df or "baseline_finish" not in df:
-        return pd.Series(np.nan, index=df.index)
-    span = (df["baseline_finish"] - df["baseline_start"]).dt.total_seconds()
-    elapsed = (pd.Timestamp(data_date) - df["baseline_start"]).dt.total_seconds()
-    return (elapsed / span.replace(0, np.nan)).clip(0, 1) * 100
-
-def weighted(df, pct_col):
-    d = df.dropna(subset=[pct_col])
-    return float((d["weight"] * d[pct_col]).sum() / d["weight"].sum()) if d["weight"].sum() else np.nan
-
-def group_progress(df, by):
-    if by not in df: return pd.DataFrame()
-    rows = []
-    for k, g in df.groupby(df[by].fillna("(blank)")):
-        rows.append({by: k, "Activities": len(g),
-                     "Planned %": weighted(g, "planned_pct"),
-                     "Actual %": weighted(g, "actual_pct")})
-    r = pd.DataFrame(rows)
-    if len(r): r["Variance %"] = r["Actual %"] - r["Planned %"]
-    return r.sort_values("Variance %")
-
-# ---------- parsers ----------
-def parse_xer(raw: bytes) -> pd.DataFrame:
-    tables, cur, fields = {}, None, None
-    for line in raw.decode("utf-8", "ignore").splitlines():
-        p = line.split("\t")
-        if p[0] == "%T": cur, fields = p[1], None; tables[cur] = []
-        elif p[0] == "%F" and cur: fields = p[1:]
-        elif p[0] == "%R" and cur and fields:
-            tables[cur].append(dict(zip(fields, p[1:])))
-    task = pd.DataFrame(tables.get("TASK", []))
-    if task.empty: raise ValueError("No TASK table found in XER")
-    wbs = pd.DataFrame(tables.get("PROJWBS", []))
-    if len(wbs) and "wbs_id" in task:
-        task = task.merge(wbs[["wbs_id","wbs_short_name"]], on="wbs_id", how="left") \
-                   .rename(columns={"wbs_short_name": "wbs"})
-    rsrc = pd.DataFrame(tables.get("TASKRSRC", []))
-    if len(rsrc) and "task_id" in rsrc:
-        agg = rsrc.groupby("task_id").agg(
-            budgeted_units=("target_qty", lambda x: to_num(x).sum()),
-            actual_units=("act_reg_qty", lambda x: to_num(x).sum())).reset_index()
-        task = task.merge(agg, on="task_id", how="left")
-    proj = pd.DataFrame(tables.get("PROJECT", []))
-    if len(proj) and "last_recalc_date" in proj:
-        st.session_state["data_date_hint"] = proj["last_recalc_date"].iloc[0]
-    return task
-
-def parse_xml(raw: bytes) -> pd.DataFrame:
-    root = ET.fromstring(raw)
-    ns = {"p": root.tag.split("}")[0].strip("{")} if "}" in root.tag else {}
-    acts = root.findall(".//p:Activity", ns) if ns else root.findall(".//Activity")
-    rows = [{re.sub(r"\{.*\}", "", ch.tag): ch.text for ch in a} for a in acts]
-    if not rows: raise ValueError("No Activity elements found in XML")
-    return pd.DataFrame(rows)
-
-def load(upload) -> pd.DataFrame:
-    name, raw = upload.name.lower(), upload.getvalue()
-    if name.endswith(".xer"): df = parse_xer(raw)
-    elif name.endswith(".xml"): df = parse_xml(raw)
-    elif name.endswith(".csv"): df = pd.read_csv(io.BytesIO(raw))
-    else: df = pd.read_excel(io.BytesIO(raw))
-    return prepare(df)
-
-# ---------- UI ----------
-st.title("Primavera P6 Project Progress Dashboard")
-up = st.file_uploader("Upload P6 export (Excel / CSV / XER / XML)", type=["xlsx","xls","csv","xer","xml"])
-prev = st.file_uploader("Optional: previous-period file (period comparison)", type=["xlsx","xls","csv","xer","xml"])
-
-if not up:
-    st.info("Upload a P6 export to populate the dashboard. Nothing is shown until real data is loaded.")
+# ------------------------------------------------------------------ optional password
+_pw = ui.secret("APP_PASSWORD")
+if _pw and not st.session_state.get("authed"):
+    st.title("📊 P6 Progress Dashboard")
+    typed = st.text_input("Password", type="password")
+    if typed and hmac.compare_digest(typed, str(_pw)):
+        st.session_state["authed"] = True
+        st.rerun()
+    elif typed:
+        st.error("Wrong password.")
     st.stop()
 
-df = load(up)
-hint = pd.to_datetime(st.session_state.get("data_date_hint"), errors="coerce")
-data_date = st.sidebar.date_input("Data date", value=(hint.date() if pd.notna(hint) else datetime.today().date()))
-df["planned_pct"] = planned_pct(df, data_date)
 
-# filters
-f = df.copy()
-for col in ["wbs","sub_wbs","activity_code","discipline","resource","status_bucket"]:
-    if col in f and f[col].notna().any():
-        opts = sorted(f[col].dropna().astype(str).unique())
-        sel = st.sidebar.multiselect(col.replace("_"," ").title(), opts)
-        if sel: f = f[f[col].astype(str).isin(sel)]
+# ------------------------------------------------------------------ database + cached readers
+@st.cache_resource(show_spinner=False)
+def get_eng():
+    return db.get_engine(ui.secret("DATABASE_URL"))
 
-planned, actual = weighted(f, "planned_pct"), weighted(f, "actual_pct")
-st.caption(f"Progress metric: **{f['pct_metric'].iloc[0]}** | Weighting: **{f['weight_basis'].iloc[0]}** | Data date: **{data_date}**")
 
-k = st.columns(6)
-k[0].metric("Total Activities", len(f))
-k[1].metric("Completed", (f.status_bucket=="Completed").sum())
-k[2].metric("In Progress", (f.status_bucket=="In Progress").sum())
-k[3].metric("Not Started", (f.status_bucket=="Not Started").sum())
-k[4].metric("Planned %", f"{planned:.1f}%" if pd.notna(planned) else "n/a")
-k[5].metric("Actual %", f"{actual:.1f}%" if pd.notna(actual) else "n/a",
-            delta=f"{actual-planned:.1f}%" if pd.notna(actual) and pd.notna(planned) else None)
-k = st.columns(6)
-k[0].metric("Delayed", int(f.delayed.sum()))
-k[1].metric("Critical (TF<=0)", int(f.critical.sum()) if "total_float" in f else "n/a")
-k[2].metric("Budgeted Units", f"{f.get('budgeted_units', pd.Series(dtype=float)).sum():,.0f}")
-k[3].metric("Actual Units", f"{f.get('actual_units', pd.Series(dtype=float)).sum():,.0f}")
-if "baseline_finish" in f and "forecast_finish" in f:
-    bf, ff = f.baseline_finish.max(), f.forecast_finish.max()
-    k[4].metric("Baseline Finish", str(bf.date()) if pd.notna(bf) else "n/a")
-    k[5].metric("Forecast Finish", str(ff.date()) if pd.notna(ff) else "n/a",
-                delta=f"{(ff-bf).days} days" if pd.notna(bf) and pd.notna(ff) else None,
-                delta_color="inverse")
+try:
+    eng, db_error = get_eng(), None
+except Exception as ex:  # bad URL, no network ...
+    eng, db_error = None, str(ex)
 
-tabs = st.tabs(["Executive","Progress","Critical & Forecast","EVM","Look-Ahead",
-                "Schedule Health","Resources","Validation","Download"])
 
-with tabs[0]:
-    st.subheader("Executive Summary")
-    rag = "🔴 Behind" if pd.notna(actual) and pd.notna(planned) and actual < planned - 2 else \
-          "🟠 Watch" if pd.notna(actual) and pd.notna(planned) and actual < planned else "🟢 On / ahead"
-    st.write(f"**Status:** {rag}  |  **Schedule variance:** {actual-planned:.1f}% " if pd.notna(actual) else "Progress % unavailable in file.")
-    cols = [c for c in ["activity_id","activity_name","wbs","finish_variance_days","total_float","actual_pct"] if c in f]
-    st.write("**Top delayed activities**"); st.dataframe(f.sort_values("finish_variance_days", ascending=False)[cols].head(5), use_container_width=True)
-    st.write("**Top critical activities**")
-    st.dataframe(f[f.critical].sort_values("total_float")[cols].head(5) if "total_float" in f else "Total Float not in file.", use_container_width=True)
+@st.cache_data(show_spinner="Reading file…")
+def read_file(name, raw, proj_id, unit, frac):
+    return parsers.load_file(name, raw, proj_id, unit, frac)
 
-with tabs[1]:
-    for by in ["wbs","sub_wbs","activity_code","discipline","resource"]:
-        g = group_progress(f, by)
+
+@st.cache_data(show_spinner=False)
+def xer_projects(raw):
+    return parsers.list_xer_projects(raw)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def q_projects(_e):
+    return db.list_projects(_e)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def q_snapshots(_e, project):
+    return db.list_snapshots(_e, project)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def q_portfolio(_e):
+    return db.portfolio(_e)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def q_activities(_e, sid):
+    snaps = pd.read_sql(db.text("SELECT * FROM snapshots WHERE snapshot_id=:i"), _e, params={"i": int(sid)})
+    row = snaps.iloc[0] if len(snaps) else None
+    return parsers.add_flags(db.load_activities(_e, sid, row))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def q_act_hist(_e, project, aid):
+    return db.activity_history(_e, project, aid)
+
+
+# ------------------------------------------------------------------ sidebar: choose data
+df, meta, project, fh = None, {}, "", None
+with st.sidebar:
+    st.markdown("### 📊 P6 Progress")
+    modes = ["Upload file"] + (["Saved snapshot"] if eng else [])
+    mode = st.radio("Data source", modes, horizontal=True, label_visibility="collapsed")
+
+    if mode == "Upload file":
+        up = st.file_uploader("P6 export", type=["xlsx", "xls", "csv", "xer", "xml"])
+        with st.expander("Import options"):
+            unit = st.selectbox("Durations in file are", ["auto", "days", "hours"])
+            frac = st.selectbox("% values are fractions (0–1)?", ["auto", "yes", "no"])
+        if up:
+            raw, proj_id = up.getvalue(), None
+            fh = hashlib.sha256(raw).hexdigest()
+            try:
+                if up.name.lower().endswith(".xer"):
+                    pr = xer_projects(raw)
+                    if len(pr) > 1:
+                        names = dict(zip(pr["proj_id"], pr["name"] + " (" + pr["tasks"].astype(str) + " activities)"))
+                        proj_id = st.selectbox("Project inside this XER", list(names), format_func=names.get)
+                df, meta = read_file(up.name, raw, proj_id, unit, frac)
+                df = df.copy()
+            except Exception as ex:
+                st.error(f"Could not read this file: {ex}")
+        if df is not None:
+            project = st.text_input("Project name", value=meta.get("project_name") or Path(up.name).stem,
+                                    key=f"pn_{fh}").strip()
+            dd = st.date_input("Data date", value=pd.Timestamp(meta["data_date"]).date(), key=f"dd_{fh}")
+            df["planned_pct"] = metrics.planned_pct(df, dd)
+            if eng and project:
+                sid_existing = db.snapshot_id(eng, project, dd)
+                label = st.text_input("Baseline label (optional)", key=f"bl_{fh}", placeholder="e.g. BL2 – Mar 2026")
+                if st.button("Replace saved snapshot" if sid_existing else "💾 Save to history", type="primary"):
+                    try:
+                        db.save_snapshot(eng, project, dd, df, metrics.headline(df), fh, label or None,
+                                         replace=bool(sid_existing))
+                        st.cache_data.clear()
+                        st.success("Saved to history.")
+                    except Exception as ex:
+                        st.error(f"Save failed: {ex}")
+    else:
+        projects = q_projects(eng)
+        if not projects:
+            st.info("No saved projects yet. Upload a file and press Save.")
+        else:
+            project = st.selectbox("Project", projects)
+            snaps = q_snapshots(eng, project)
+            ids = list(snaps["snapshot_id"][::-1])
+            when = dict(zip(snaps["snapshot_id"], snaps["data_date"].dt.strftime("%d %b %Y")))
+            sid = st.selectbox("Snapshot (data date)", ids, format_func=when.get)
+            df = q_activities(eng, sid).copy()
+            dd = snaps.loc[snaps["snapshot_id"] == sid, "data_date"].iloc[0].date()
+            meta = {"project_name": project, "source": "Saved snapshot", "excluded_loe_wbs": 0}
+            df["planned_pct"] = metrics.planned_pct(df, dd)
+    if db_error:
+        st.warning("History database unavailable – running without history.\n\n" + db_error[:200])
+    elif eng:
+        st.caption("History: " + ("Supabase / Postgres" if ui.secret("DATABASE_URL") else "local SQLite file"))
+
+if df is None:
+    st.title("📊 P6 Progress Dashboard")
+    st.info("Upload a Primavera P6 export (Excel, CSV, XER or XML) in the sidebar to begin. "
+            "Nothing is shown until real data is loaded, and nothing is made up.")
+    st.stop()
+
+# ------------------------------------------------------------------ filters
+FILTERS = [("wbs", "WBS"), ("sub_wbs", "Sub-WBS"), ("activity_code", "Activity code"),
+           ("discipline", "Discipline"), ("resource", "Resource"), ("status_bucket", "Status")]
+f = df
+with st.sidebar.expander("Filters"):
+    for col, lab in FILTERS:
+        if metrics.has(df, col):
+            opts = sorted(df[col].dropna().astype(str).unique())
+            sel = st.multiselect(lab, opts, key=f"flt_{col}_{abs(hash(tuple(opts)))}")
+            if sel:
+                f = f[f[col].astype(str).isin(sel)]
+if f.empty:
+    st.warning("The current filters match no activities. Clear a filter in the sidebar.")
+    st.stop()
+
+head = metrics.headline(f)
+dd_ts = pd.Timestamp(dd)
+history = q_snapshots(eng, project) if (eng and project) else pd.DataFrame()
+prev_head = None
+if len(history):
+    p = history[history["data_date"] < dd_ts]
+    if len(p):
+        prev_head = {"actual": p["actual_pct"].iloc[-1]}
+
+GROUPS = [("wbs", "WBS"), ("sub_wbs", "Sub-WBS"), ("activity_code", "Activity code"),
+          ("discipline", "Discipline"), ("resource", "Resource")]
+
+# ------------------------------------------------------------------ header + navigation
+rag_text, rag_color = metrics.rag(head["variance"])
+ui.header(project or "Project", rag_text, rag_color,
+          f"Data date {dd_ts:%d %b %Y}  ·  Progress: {f['pct_metric'].iloc[0]}  ·  Weighted by: {f['weight_basis'].iloc[0]}")
+PAGES = ["Overview", "Progress", "Schedule", "Cost & Resources", "History", "AI Assistant", "Data"]
+if hasattr(st, "segmented_control"):
+    page = st.segmented_control("Page", PAGES, default="Overview", key="page", label_visibility="collapsed")
+else:
+    page = st.radio("Page", PAGES, horizontal=True, key="page", label_visibility="collapsed")
+page = page or "Overview"
+
+
+# ------------------------------------------------------------------ pages
+def page_overview():
+    h = head
+    ui.kpis([
+        dict(label="Planned", value=ui.fmt_pct(h["planned"]), bar=h["planned"], color=ui.PLANNED, hero=True),
+        dict(label="Actual", value=ui.fmt_pct(h["actual"]), bar=h["actual"], color=ui.ACTUAL, hero=True),
+        dict(label="Variance", sub=rag_text, hero=True, tint=True, color=rag_color,
+             value=f"{h['variance']:+.1f} pts" if h["variance"] == h["variance"] else "n/a"),
+        dict(label="Forecast finish", value=ui.fmt_date(h["forecast_finish"]), hero=True,
+             sub=(f"{h['slip_days']:+d} days vs baseline " + ui.fmt_date(h["baseline_finish"])) if h["slip_days"] is not None else None),
+    ])
+    ui.kpis([
+        dict(label="Activities", value=f"{h['total']:,}"), dict(label="Completed", value=f"{h['completed']:,}"),
+        dict(label="In progress", value=f"{h['in_progress']:,}"), dict(label="Not started", value=f"{h['not_started']:,}"),
+        dict(label="Delayed (open)", value=f"{h['delayed']:,}"),
+        dict(label="Critical (open)", value=f"{h['critical']:,}" if metrics.has(f, "total_float") else "n/a",
+             sub=None if metrics.has(f, "total_float") else "Total Float not in file"),
+    ])
+    ui.note(metrics.narrative(h, prev_head))
+    c1, c2 = st.columns([2, 1])
+    with c1:
+        st.markdown("**Top delayed activities**")
+        cols = ["activity_id", "activity_name", "wbs", "finish_variance_days", "total_float", "actual_pct"]
+        ui.table(f[f.delayed].sort_values("finish_variance_days", ascending=False).head(8), cols)
+        st.markdown("**Top critical activities**")
+        if metrics.has(f, "total_float"):
+            ui.table(f[f.critical].sort_values("total_float").head(8), cols)
+        else:
+            st.caption("Total Float is not in the file.")
+    with c2:
+        cnt = f["status_bucket"].value_counts()
+        fig = go.Figure(go.Pie(labels=cnt.index, values=cnt.values, hole=0.62, sort=False,
+                               marker_colors=[ui.STATUS_COLORS.get(k, "#999") for k in cnt.index]))
+        fig.add_annotation(text=f"<b>{h['completed'] / h['total'] * 100:.0f}%</b><br>complete", showarrow=False,
+                           font=dict(size=18))
+        fig.update_layout(showlegend=True, legend=dict(orientation="h", y=-0.05))
+        ui.chart(ui.style_fig(fig, 340), "donut")
+
+
+def page_progress():
+    opts = {lab: col for col, lab in GROUPS if metrics.has(f, col)}
+    if opts:
+        lab = st.selectbox("Group by", list(opts))
+        g = metrics.group_progress(f, opts[lab])
         if len(g):
-            st.subheader(f"{by.replace('_',' ').title()}-wise Progress")
-            st.dataframe(g, use_container_width=True)
-            st.plotly_chart(px.bar(g, x=by, y=["Planned %","Actual %"], barmode="group"), use_container_width=True)
-    # S-curve from baseline spread vs actual finish
-    if "baseline_finish" in f:
-        months = pd.date_range(f.baseline_start.min(), f.baseline_finish.max(), freq="ME")
-        curve = pd.DataFrame({"Month": months,
-            "Planned %": [weighted(f.assign(p=planned_pct(f, m)), "p") for m in months]})
-        done = f[f.status_bucket=="Completed"]
-        curve["Actual %"] = [weighted(f.assign(p=np.where(f.index.isin(done[done.actual_finish<=m].index),100,0)), "p")
-                             if "actual_finish" in f else np.nan for m in months]
-        st.subheader("S-Curve"); st.plotly_chart(px.line(curve, x="Month", y=["Planned %","Actual %"], markers=True), use_container_width=True)
-    st.plotly_chart(px.pie(f, names="status_bucket", hole=.45, title="Activity Status"), use_container_width=True)
-
-with tabs[2]:
-    if "total_float" not in f:
-        st.warning("Total Float not in file — critical / near-critical analysis unavailable. Include Total Float in the export.")
+            gg = g.head(25).iloc[::-1]
+            fig = go.Figure()
+            fig.add_bar(y=gg["Group"], x=gg["Planned %"], name="Planned", orientation="h", marker_color=ui.PLANNED)
+            fig.add_bar(y=gg["Group"], x=gg["Actual %"], name="Actual", orientation="h", marker_color=ui.ACTUAL)
+            fig.update_layout(barmode="group", xaxis=dict(range=[0, 100], title="% complete"))
+            ui.chart(ui.style_fig(fig, max(300, 70 + 38 * len(gg))), "grp")
+            if len(g) > 25:
+                st.caption(f"Chart shows the 25 groups furthest behind; the table has all {len(g)}.")
+            ui.table(g)
     else:
-        for label, sub in [("Critical (TF <= 0)", f[f.total_float<=0]),
-                           ("Near-critical 1-10d", f[(f.total_float>0)&(f.total_float<=10)]),
-                           ("Near-critical 11-20d", f[(f.total_float>10)&(f.total_float<=20)])]:
-            st.subheader(label); st.dataframe(sub.sort_values("total_float"), use_container_width=True)
-    st.subheader("Delayed Activities")
-    st.dataframe(f[f.delayed].sort_values("finish_variance_days", ascending=False), use_container_width=True)
-    if prev:
-        p = load(prev)
-        if "total_float" in p and "activity_id" in f:
-            merged = f.merge(p[["activity_id","total_float"]], on="activity_id", suffixes=("","_prev"))
-            merged["float_erosion"] = merged.total_float - merged.total_float_prev
-            st.subheader("Float Erosion vs Previous Period")
-            st.dataframe(merged.sort_values("float_erosion").head(20), use_container_width=True)
+        st.info("No WBS, activity code, discipline or resource fields in this file, so group-wise progress is unavailable.")
 
-with tabs[3]:
-    basis = "cost" if "budgeted_cost" in f and f.budgeted_cost.sum() else "units"
-    bac = f.get(f"budgeted_{basis}", pd.Series(dtype=float)).sum()
-    ac = f.get(f"actual_{basis}", pd.Series(dtype=float)).sum()
-    if bac:
-        pv, ev = bac*planned/100, bac*actual/100
-        c = st.columns(4)
-        c[0].metric(f"PV ({basis})", f"{pv:,.0f}"); c[1].metric("EV", f"{ev:,.0f}")
-        c[2].metric("AC", f"{ac:,.0f}"); c[3].metric("BAC", f"{bac:,.0f}")
-        c = st.columns(4)
-        c[0].metric("SPI", f"{ev/pv:.2f}" if pv else "n/a")
-        c[1].metric("CPI", f"{ev/ac:.2f}" if ac else "n/a")
-        c[2].metric("TCPI", f"{(bac-ev)/(bac-ac):.2f}" if bac!=ac else "n/a")
-        c[3].metric("EAC", f"{bac/(ev/ac):,.0f}" if ac and ev else "n/a")
+    st.subheader("S-curve")
+    sc = metrics.scurve(f, dd)
+    if sc.empty:
+        st.info("S-curve needs Baseline Start and Baseline Finish.")
+        return
+    fig = go.Figure()
+    fig.add_scatter(x=sc["Date"], y=sc["Planned %"], name="Planned", mode="lines", line=dict(color=ui.PLANNED, width=3))
+    fig.add_scatter(x=sc["Date"], y=sc["Actual % (reconstructed)"], name="Actual (reconstructed, approx.)",
+                    mode="lines", line=dict(color=ui.ACTUAL, width=2, dash="dot"))
+    if len(history):
+        fig.add_scatter(x=history["data_date"], y=history["actual_pct"], name="Actual (saved snapshots)",
+                        mode="lines+markers", line=dict(color=ui.ACTUAL, width=3), marker=dict(size=8))
+    x = dd_ts.to_pydatetime()
+    fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, yref="paper", line=dict(color="#DC2626", dash="dash"))
+    fig.add_annotation(x=x, y=1, yref="paper", text="Data date", showarrow=False, yanchor="bottom",
+                       font=dict(color="#DC2626"))
+    fig.update_yaxes(range=[0, 102], title="% complete")
+    ui.chart(ui.style_fig(fig, 420), "scurve")
+    st.caption("Planned is linear between baseline start and finish. The reconstructed line is estimated from actual "
+               "dates; the solid line is what each saved snapshot really reported.")
+
+
+def health_checks():
+    o = f[f.status_bucket != "Completed"]
+    rows = []
+
+    def add(name, val, thr, bad):
+        rows.append({"Check": name, "Value": float(val), "Target": thr, "Status": "⚠️ Review" if bad else "✅ OK"})
+    if metrics.has(f, "total_float") and len(o):
+        v = (o.total_float > 44).mean() * 100
+        add("Open activities with float > 44 d (%)", v, "< 5", v >= 5)
+    if metrics.has(f, "original_duration") and len(o):
+        v = (o.original_duration > 44).mean() * 100
+        add("Open activities with duration > 44 d (%)", v, "< 5", v >= 5)
+    if "resource" in f:
+        v = f.resource.isna().mean() * 100
+        add("Activities without a resource (%)", v, "0", v > 0)
+    if "wbs" in f:
+        v = f.wbs.isna().mean() * 100
+        add("Activities without WBS (%)", v, "0", v > 0)
+    if metrics.has(f, "actual_start"):
+        n = (f.actual_start > dd_ts).sum()
+        add("Actual starts after data date", n, "0", n > 0)
+    if metrics.has(f, "actual_finish"):
+        n = (f.actual_finish > dd_ts).sum()
+        add("Actual finishes after data date", n, "0", n > 0)
+    add("Duplicate Activity IDs", f.activity_id.duplicated().sum(), "0", f.activity_id.duplicated().any())
+    return pd.DataFrame(rows)
+
+
+def page_schedule():
+    t = st.tabs(["Critical", "Delayed", "Look-ahead", "Health", "Since last snapshot"])
+    cols = ["activity_id", "activity_name", "wbs", "start", "forecast_finish", "total_float", "finish_variance_days",
+            "actual_pct"]
+    with t[0]:
+        if not metrics.has(f, "total_float"):
+            st.warning("Total Float is not in the file, so critical analysis is unavailable. Include it in the export.")
+        else:
+            o = f[f.status_bucket != "Completed"]
+            tf = o.total_float
+            parts = [("Critical (float ≤ 0)", o[tf <= 0]), ("Near-critical 1–10 d", o[(tf > 0) & (tf <= 10)]),
+                     ("Near-critical 11–20 d", o[(tf > 10) & (tf <= 20)])]
+            ui.kpis([dict(label=n, value=f"{len(d):,}") for n, d in parts])
+            for i, (n, d) in enumerate(parts):
+                with st.expander(f"{n} – {len(d)} activities", expanded=i == 0):
+                    ui.table(d.sort_values("total_float"), cols, height=320, all_cols_expander=True)
+    with t[1]:
+        d = f[f.delayed].sort_values("finish_variance_days", ascending=False)
+        st.caption("Open activities whose forecast finish is later than their baseline finish.")
+        ui.table(d, cols, height=420, all_cols_expander=True)
+    with t[2]:
+        weeks = st.slider("Weeks ahead", 1, 12, 4)
+        end = dd_ts + pd.Timedelta(weeks=weeks)
+        s = f["start"] if "start" in f else pd.Series(pd.NaT, index=f.index)
+        e_ = f["forecast_finish"]
+        m = (f.status_bucket != "Completed") & (((s >= dd_ts) & (s <= end)) | ((e_ >= dd_ts) & (e_ <= end)))
+        st.markdown(f"**{int(m.sum())} open activities start or finish by {end:%d %b %Y}**")
+        ui.table(f[m].sort_values("forecast_finish"), cols, height=360, all_cols_expander=True)
+        if metrics.has(f, "baseline_start"):
+            miss = f[(f.baseline_start <= dd_ts) & (f.status_bucket == "Not Started")]
+            st.markdown(f"**Missed starts: {len(miss)}** (baseline start passed, not started)")
+            ui.table(miss, cols, height=300)
+    with t[3]:
+        ui.table(health_checks())
+        st.caption("Targets follow common DCMA-style rules of thumb. Logic checks (missing predecessors, leads/lags, "
+                   "relationship types) need the TASKPRED table from an XER and are not included yet.")
+    with t[4]:
+        if not eng:
+            st.info("Comparison needs the history database.")
+        else:
+            prev = db.previous_snapshot(eng, project, dd) if project else None
+            if prev is None:
+                st.info("No earlier snapshot of this project is saved. Save this period, then upload the next one.")
+            else:
+                st.caption(f"Compared with the snapshot of {prev['data_date']:%d %b %Y}.")
+                show_compare(q_activities(eng, int(prev["snapshot_id"])), f)
+
+
+def show_compare(old, new):
+    m = metrics.compare(old, new)
+    slipped = int((m["finish_shift_days"] > 0).sum())
+    lost = int((m["float_change"] < 0).sum()) if "float_change" in m else 0
+    moved = int((m["progress_change"] > 0).sum())
+    ui.kpis([dict(label="Progressed", value=f"{moved:,}"), dict(label="Finish slipped", value=f"{slipped:,}"),
+             dict(label="Lost float", value=f"{lost:,}" if "float_change" in m else "n/a"),
+             dict(label="New activities", value=f"{int(m['new_activity'].sum()):,}")])
+    order = "finish_shift_days"
+    cols = ["activity_id", "activity_name", "wbs", "progress_change", "float_change", "finish_shift_days", "actual_pct"]
+    st.markdown("**Biggest finish slips**")
+    ui.table(m.sort_values(order, ascending=False).head(50), cols, height=360)
+    if "float_change" in m:
+        st.markdown("**Biggest float erosion**")
+        ui.table(m.sort_values("float_change").head(50), cols, height=360)
+
+
+def page_cost():
+    e = metrics.evm(f)
+    if not e:
+        st.warning("No budgeted cost or units in the file, so earned value is unavailable.")
     else:
-        st.warning("No budgeted cost/units in file — EVM unavailable.")
+        u = e["basis"]
+        n = lambda v: "n/a" if v != v else f"{v:,.0f}"
+        r = lambda v: "n/a" if v != v else f"{v:.2f}"
+        ui.kpis([dict(label=f"Planned value ({u})", value=n(e["pv"])), dict(label="Earned value", value=n(e["ev"])),
+                 dict(label="Actual", value=n(e["ac"])), dict(label="Budget at completion", value=n(e["bac"]))])
+        ui.kpis([dict(label="SPI", value=r(e["spi"]), sub="schedule: EV / PV"),
+                 dict(label="CPI" if u == "cost" else "Productivity", value=r(e["cpi"]), sub="EV / actual " + u),
+                 dict(label="TCPI", value=r(e["tcpi"])), dict(label="EAC", value=n(e["eac"]))])
+        if u == "units":
+            st.caption("No cost in the file, so EVM runs on units. 'Productivity' is earned units per actual unit.")
+    if metrics.has(f, "resource"):
+        g = metrics.group_progress(f, "resource")
+        if len(g):
+            st.subheader("Resource-wise progress")
+            ui.table(g)
+    else:
+        st.info("No resource field in this file. Export resource assignments, or use an XER.")
 
-with tabs[4]:
-    dd = pd.Timestamp(data_date)
-    for weeks in [2,4,6]:
-        end = dd + timedelta(weeks=weeks)
-        st.subheader(f"{weeks}-Week Look-Ahead (to {end.date()})")
-        mask = ((f.get("start", pd.Series(pd.NaT,index=f.index))>=dd) & (f.get("start", pd.Series(pd.NaT,index=f.index))<=end)) | \
-               ((f.get("finish", pd.Series(pd.NaT,index=f.index))>=dd) & (f.get("finish", pd.Series(pd.NaT,index=f.index))<=end))
-        st.dataframe(f[mask], use_container_width=True)
-    if "baseline_start" in f:
-        missed = f[(f.baseline_start<=dd) & (f.status_bucket=="Not Started")]
-        st.subheader(f"Missed Starts ({len(missed)})"); st.dataframe(missed, use_container_width=True)
 
-with tabs[5]:
-    checks = {}
-    n = max(len(f),1)
-    if "total_float" in f: checks["High float >44d %"] = (f.total_float>44).mean()*100
-    if "original_duration" in f: checks["High duration >44d %"] = (f.original_duration>44).mean()*100
-    if "resource" in f: checks["Missing resource %"] = f.resource.isna().mean()*100
-    if "actual_start" in f: checks["Actual dates after data date"] = int((f.actual_start>pd.Timestamp(data_date)).sum())
-    checks["Missing WBS %"] = f.wbs.isna().mean()*100 if "wbs" in f else np.nan
-    st.dataframe(pd.DataFrame(checks.items(), columns=["Check","Value"]), use_container_width=True)
-    st.caption("Logic checks (missing predecessors, leads/lags, relationship types) need TASKPRED from XER — extend parse_xer() to enable.")
+def page_history():
+    if not eng:
+        st.info(db_error or "History database not available.")
+        return
+    t = st.tabs(["Trend", "Compare", "Activity", "Portfolio", "Manage"])
+    with t[0]:
+        if history.empty:
+            st.info("No snapshots saved for this project yet. Press **Save to history** in the sidebar.")
+        else:
+            fig = go.Figure()
+            fig.add_scatter(x=history["data_date"], y=history["planned_pct"], name="Planned", mode="lines+markers",
+                            line=dict(color=ui.PLANNED, width=3))
+            fig.add_scatter(x=history["data_date"], y=history["actual_pct"], name="Actual", mode="lines+markers",
+                            line=dict(color=ui.ACTUAL, width=3))
+            fig.update_yaxes(range=[0, 102], title="% complete")
+            ui.chart(ui.style_fig(fig, 360), "h_prog")
+            c1, c2 = st.columns(2)
+            with c1:
+                fig = go.Figure()
+                fig.add_scatter(x=history["data_date"], y=history["spi"], name="SPI", mode="lines+markers")
+                fig.add_scatter(x=history["data_date"], y=history["cpi"], name="CPI", mode="lines+markers")
+                fig.add_hline(y=1, line_dash="dash", line_color="#94A3B8")
+                ui.chart(ui.style_fig(fig, 300), "h_idx")
+            with c2:
+                slip = (history["forecast_finish"] - history["baseline_finish"]).dt.days
+                fig = go.Figure(go.Scatter(x=history["data_date"], y=slip, mode="lines+markers", name="Finish slip (d)",
+                                           line=dict(color="#DC2626")))
+                fig.update_yaxes(title="days vs baseline")
+                ui.chart(ui.style_fig(fig, 300), "h_slip")
+            show = history[["data_date", "planned_pct", "actual_pct", "spi", "cpi", "forecast_finish", "delayed",
+                            "critical", "baseline_label"]].rename(columns={"data_date": "Data date", "planned_pct": "Planned %",
+                            "actual_pct": "Actual %", "spi": "SPI", "cpi": "CPI", "forecast_finish": "Forecast finish",
+                            "delayed": "Delayed", "critical": "Critical", "baseline_label": "Baseline"})
+            ui.table(show.sort_values("Data date", ascending=False))
+    with t[1]:
+        if len(history) < 2:
+            st.info("Save at least two snapshots of this project to compare them.")
+        else:
+            ids = list(history["snapshot_id"])
+            when = dict(zip(history["snapshot_id"], history["data_date"].dt.strftime("%d %b %Y")))
+            c1, c2 = st.columns(2)
+            a = c1.selectbox("Earlier", ids, index=len(ids) - 2, format_func=when.get)
+            b = c2.selectbox("Later", ids, index=len(ids) - 1, format_func=when.get)
+            show_compare(q_activities(eng, a), q_activities(eng, b))
+    with t[2]:
+        if history.empty:
+            st.info("Save snapshots first.")
+        else:
+            aid = st.selectbox("Activity ID", sorted(df["activity_id"].dropna().astype(str).unique()))
+            ah = q_act_hist(eng, project, aid)
+            if ah.empty:
+                st.info("This activity is not in any saved snapshot.")
+            else:
+                c1, c2 = st.columns(2)
+                for c, col, ttl, k in [(c1, "actual_pct", "Actual %", "a1"), (c2, "total_float", "Total float (d)", "a2")]:
+                    with c:
+                        fig = go.Figure(go.Scatter(x=ah["data_date"], y=ah[col], mode="lines+markers"))
+                        fig.update_layout(title=ttl)
+                        ui.chart(ui.style_fig(fig, 280), k)
+                ui.table(ah.rename(columns={"data_date": "Data date"}))
+    with t[3]:
+        pf = q_portfolio(eng)
+        if pf.empty:
+            st.info("No projects saved yet.")
+        else:
+            v = pf["actual_pct"] - pf["planned_pct"]
+            out = pd.DataFrame({"Project": pf["project_name"], "Data date": pf["data_date"],
+                                "Status": [("🔴 Behind" if x < -2 else "🟠 Watch" if x < 0 else "🟢 On / ahead") if x == x else "–" for x in v],
+                                "Planned %": pf["planned_pct"], "Actual %": pf["actual_pct"], "Variance %": v,
+                                "SPI": pf["spi"], "CPI": pf["cpi"], "Forecast finish": pf["forecast_finish"],
+                                "Slip (d)": (pf["forecast_finish"] - pf["baseline_finish"]).dt.days,
+                                "Delayed": pf["delayed"], "Critical": pf["critical"]})
+            ui.table(out)
+            st.caption("Latest saved snapshot of every project.")
+    with t[4]:
+        if history.empty:
+            st.info("Nothing saved for this project.")
+        else:
+            ids = list(history["snapshot_id"][::-1])
+            when = dict(zip(history["snapshot_id"], history["data_date"].dt.strftime("%d %b %Y")))
+            sid = st.selectbox("Snapshot to delete", ids, format_func=when.get, key="del_sid")
+            if st.checkbox("I understand this cannot be undone", key="del_ok") and st.button("Delete snapshot"):
+                db.delete_snapshot(eng, sid)
+                st.cache_data.clear()
+                st.rerun()
+            st.divider()
+            if st.checkbox(f"Delete the whole project '{project}'", key="delp_ok") and st.button("Delete project"):
+                db.delete_project(eng, project)
+                st.cache_data.clear()
+                st.rerun()
 
-with tabs[6]:
-    g = group_progress(f, "resource")
-    if len(g): st.dataframe(g, use_container_width=True)
-    else: st.warning("No resource field in file. Export resource assignments or use XER.")
-    if "budgeted_units" in f and "actual_units" in f and f.actual_units.sum():
-        st.metric("Productivity (earned/actual units)",
-                  f"{(f.weight*f.actual_pct/100).sum()/f.actual_units.sum():.2f}")
 
-with tabs[7]:
-    st.write("**Fields detected:**", ", ".join(map(str, df.columns)))
-    st.write("**Duplicate Activity IDs:**", int(df.duplicated("activity_id").sum()) if "activity_id" in df else "n/a")
-    st.dataframe(df.isna().sum().rename("Missing values"), use_container_width=True)
+def page_ai():
+    key = ui.secret("GROQ_API_KEY")
+    if not key:
+        st.warning("Add GROQ_API_KEY to `.streamlit/secrets.toml` (or Streamlit Cloud secrets) to use the AI assistant.")
+        return
+    main = ui.secret("GROQ_MODEL", ai.DEFAULT_MODEL)
+    model = st.selectbox("Model", list(dict.fromkeys([main, ai.FAST_MODEL])),
+                         help="The 8B model is faster and has higher free-tier limits.")
+    names = st.toggle("Include activity names in what is sent to Groq", value=False,
+                      help="Off = only activity IDs, WBS and numbers are sent.")
+    groups = {lab: metrics.group_progress(f, col) for col, lab in GROUPS}
+    hc = health_checks()
+    health = dict(zip(hc["Check"], hc["Value"].round(1))) if len(hc) else {}
+    ctx = ai.build_context(project, dd, head, f, groups, history if len(history) else None, names, health)
+    st.caption("Only a compact summary is sent to Groq – never the full file.")
+    with st.expander("See exactly what is sent"):
+        st.code(ctx, language="json")
+    sk = f"sum_{project}_{dd}"
+    if st.button("✨ Generate executive summary", type="primary"):
+        with st.spinner("Asking Groq…"):
+            st.session_state[sk] = ai.summarise(key, model, ctx)
+    if st.session_state.get(sk):
+        st.markdown(st.session_state[sk])
+    st.divider()
+    st.subheader("Ask about this schedule")
+    ck = f"chat_{project}_{dd}"
+    msgs = st.session_state.setdefault(ck, [])
+    for m in msgs:
+        with st.chat_message(m["role"]):
+            st.markdown(m["content"])
+    q = st.chat_input("e.g. Which WBS is furthest behind and why might that matter?")
+    if q:
+        with st.chat_message("user"):
+            st.markdown(q)
+        with st.chat_message("assistant"):
+            with st.spinner("Thinking…"):
+                a = ai.chat(key, model, ctx, msgs, q)
+            st.markdown(a)
+        msgs += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
 
-with tabs[8]:
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as xl:
-        f.to_excel(xl, sheet_name="Activities", index=False)
-        for by in ["wbs","activity_code","discipline","resource"]:
-            g = group_progress(f, by)
-            if len(g): g.to_excel(xl, sheet_name=f"{by}_progress"[:31], index=False)
-        f[f.delayed].to_excel(xl, sheet_name="Delayed", index=False)
-        if "total_float" in f: f[f.critical].to_excel(xl, sheet_name="Critical", index=False)
-    st.download_button("Download Excel report", buf.getvalue(),
-                       "p6_progress_report.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+def page_data():
+    ui.kpis([dict(label="Rows loaded", value=f"{len(df):,}"), dict(label="After filters", value=f"{len(f):,}"),
+             dict(label="LOE / WBS-summary removed", value=f"{meta.get('excluded_loe_wbs', 0):,}"),
+             dict(label="Duplicate IDs", value=f"{int(df.activity_id.duplicated().sum()):,}")])
+    keep = [c for c in df.columns if c not in ("planned_pct",)]
+    miss = pd.DataFrame({"Field": keep, "Missing": [int(df[c].isna().sum()) for c in keep],
+                         "Filled %": [round(100 * df[c].notna().mean(), 1) for c in keep]})
+    ui.table(miss, height=380)
+    st.divider()
+    if st.button("Prepare Excel report"):
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as xl:
+            f.drop(columns=["pct_metric", "weight_basis"], errors="ignore").to_excel(xl, "Activities", index=False)
+            for col, lab in GROUPS:
+                g = metrics.group_progress(f, col)
+                if len(g):
+                    g.to_excel(xl, f"{lab}_progress"[:31], index=False)
+            f[f.delayed].to_excel(xl, "Delayed", index=False)
+            if metrics.has(f, "total_float"):
+                f[f.critical].to_excel(xl, "Critical", index=False)
+        st.session_state["xlsx"] = buf.getvalue()
+    if st.session_state.get("xlsx"):
+        st.download_button("⬇️ Download Excel report", st.session_state["xlsx"], "p6_progress_report.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+
+{"Overview": page_overview, "Progress": page_progress, "Schedule": page_schedule, "Cost & Resources": page_cost,
+ "History": page_history, "AI Assistant": page_ai, "Data": page_data}[page]()
