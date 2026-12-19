@@ -18,70 +18,6 @@ import streamlit as st
 
 st.set_page_config(page_title="P6 Project Progress Dashboard", layout="wide")
 
-# ---------- TECH THEME ----------
-import plotly.io as pio
-pio.templates.default = "plotly_dark"
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&family=JetBrains+Mono:wght@500&display=swap');
-html, body, [class*="css"] { font-family:'Inter',sans-serif; }
-.stApp {
-  background:
-    radial-gradient(900px 500px at 15% -10%, rgba(0,229,255,.18), transparent 60%),
-    radial-gradient(800px 500px at 90% 0%, rgba(124,58,237,.22), transparent 60%),
-    linear-gradient(180deg,#050816 0%,#070b1f 55%,#050816 100%);
-  color:#e6edf7;
-}
-.block-container { padding-top:1.2rem; max-width:1500px; }
-.hero {
-  padding:26px 30px; border-radius:20px; margin-bottom:18px;
-  background:linear-gradient(120deg,rgba(0,229,255,.14),rgba(124,58,237,.16) 55%,rgba(255,45,149,.10));
-  border:1px solid rgba(0,229,255,.35);
-  box-shadow:0 0 40px rgba(0,229,255,.12), inset 0 1px 0 rgba(255,255,255,.08);
-}
-.hero h1 { margin:0; font-size:2.1rem; font-weight:800; letter-spacing:-.02em;
-  background:linear-gradient(90deg,#00e5ff,#7c3aed,#ff2d95);
-  -webkit-background-clip:text; background-clip:text; color:transparent; }
-.hero p { margin:6px 0 0; color:#9fb3c8; font-size:.95rem; }
-.hero .badge { display:inline-block; margin-top:12px; padding:4px 12px; border-radius:999px;
-  font-family:'JetBrains Mono',monospace; font-size:.72rem; color:#00e5ff;
-  border:1px solid rgba(0,229,255,.5); background:rgba(0,229,255,.08); }
-[data-testid="stMetric"] {
-  background:linear-gradient(160deg,rgba(255,255,255,.07),rgba(255,255,255,.02));
-  border:1px solid rgba(0,229,255,.25); border-radius:16px; padding:16px 18px;
-  box-shadow:0 8px 28px rgba(0,0,0,.35); backdrop-filter:blur(8px);
-  transition:transform .15s ease, border-color .15s ease;
-}
-[data-testid="stMetric"]:hover { transform:translateY(-3px); border-color:rgba(0,229,255,.7); }
-[data-testid="stMetricLabel"] { color:#8ea6bf !important; text-transform:uppercase;
-  letter-spacing:.08em; font-size:.7rem !important; font-weight:600; }
-[data-testid="stMetricValue"] { color:#fff; font-weight:800; font-family:'JetBrains Mono',monospace; }
-section[data-testid="stSidebar"] { background:linear-gradient(180deg,#070b1f,#0a1030);
-  border-right:1px solid rgba(0,229,255,.2); }
-.stTabs [data-baseweb="tab-list"] { gap:6px; }
-.stTabs [data-baseweb="tab"] { background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08);
-  border-radius:12px 12px 0 0; color:#9fb3c8; padding:10px 18px; font-weight:600; }
-.stTabs [aria-selected="true"] { color:#00e5ff !important; border-color:rgba(0,229,255,.55);
-  background:rgba(0,229,255,.08); box-shadow:0 -4px 18px rgba(0,229,255,.15); }
-.stButton>button, .stDownloadButton>button {
-  background:linear-gradient(90deg,#00b8d9,#7c3aed); color:#fff; border:none;
-  border-radius:12px; font-weight:700; padding:.6rem 1.4rem;
-  box-shadow:0 6px 20px rgba(124,58,237,.4); }
-.stButton>button:hover, .stDownloadButton>button:hover { filter:brightness(1.15); color:#fff; }
-[data-testid="stFileUploader"] { background:rgba(255,255,255,.03);
-  border:1.5px dashed rgba(0,229,255,.45); border-radius:16px; padding:10px; }
-[data-testid="stDataFrame"] { border:1px solid rgba(255,255,255,.1); border-radius:14px; overflow:hidden; }
-h2,h3 { color:#e6edf7 !important; letter-spacing:-.01em; }
-hr { border-color:rgba(0,229,255,.2); }
-</style>
-<div class="hero">
-  <h1>PRIMAVERA P6 · PROJECT PROGRESS</h1>
-  <p>Schedule performance, critical path, EVM and look-ahead — calculated live from your P6 export.</p>
-  <span class="badge">● PROJECT CONTROLS // LIVE DASHBOARD</span>
-</div>
-""", unsafe_allow_html=True)
-
-
 # ---------- column normalisation ----------
 ALIASES = {
     "activity_id": ["activity id", "task_code", "id"],
@@ -240,6 +176,7 @@ def load(upload) -> pd.DataFrame:
     return prepare(df)
 
 # ---------- UI ----------
+st.title("Primavera P6 Project Progress Dashboard")
 up = st.file_uploader("Upload P6 export (Excel / CSV / XER / XML)", type=["xlsx","xls","csv","xer","xml"])
 prev = st.file_uploader("Optional: previous-period file (period comparison)", type=["xlsx","xls","csv","xer","xml"])
 
