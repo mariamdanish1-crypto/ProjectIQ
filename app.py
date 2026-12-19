@@ -3,6 +3,7 @@ from projectiq.database import init_db, list_projects, get_project, save_project
 from projectiq.parsers import parse_schedule
 from projectiq.analytics import enrich_activities, project_metrics, portfolio_frame
 from projectiq.reports import build_excel_report
+from projectiq.ai import summarize_schedule
 from projectiq.ui import apply_theme, kpi, section_title
 
 st.set_page_config(page_title="ProjectIQ | Project Intelligence", page_icon="◈", layout="wide", initial_sidebar_state="expanded")
@@ -81,18 +82,18 @@ elif page == "Project Repository":
     st.caption("Step 1 of 2: save the project here. Step 2: upload its schedule file in **Progress Monitoring** (left menu).")
     with st.form("new_project", clear_on_submit=True):
         a,b,c = st.columns(3)
-        pid = a.text_input("Project ID *")
-        name = b.text_input("Project name *")
-        category = c.text_input("Category")
+        pid = a.text_input("Project ID *", placeholder="Example: PRJ-01 (required)")
+        name = b.text_input("Project name *", placeholder="Example: Riyadh Office Tower (required)")
+        category = c.text_input("Category", placeholder="Example: Construction")
         d,e,f = st.columns(3)
-        owner = d.text_input("Owner / Client")
-        dept = e.text_input("Department")
-        manager = f.text_input("Project manager")
+        owner = d.text_input("Owner / Client", placeholder="Who the project is for")
+        dept = e.text_input("Department", placeholder="Example: Projects")
+        manager = f.text_input("Project manager", placeholder="Manager name")
         g,h,i = st.columns(3)
         status = g.selectbox("Status", ["Not Started","Ongoing","On Hold","Completed","Cancelled"])
         stage = h.selectbox("Lifecycle stage", ["Initiation","Planning","Engineering","Procurement","Construction","Commissioning","Handover","Closeout"])
         budget = i.number_input("Approved budget (optional)", min_value=0.0, step=1000.0)
-        scope = st.text_area("Scope / description")
+        scope = st.text_area("Scope / description", placeholder="Optional: one or two lines about the project")
         submitted = st.form_submit_button("Save project record", type="primary")
         if submitted:
             if not pid.strip() or not name.strip():
@@ -164,6 +165,18 @@ elif page == "Progress Monitoring":
                 kpi(b,"PLANNED PROGRESS",f"{m['planned_progress']:.1f}%" if m["planned_progress"] is not None else "N/A","Baseline dates required")
                 kpi(c,"PROGRESS VARIANCE",f"{m['progress_variance']:+.1f} pp" if m["progress_variance"] is not None else "N/A","Actual minus planned")
                 kpi(d,"FORECAST FINISH",m["forecast_finish"] or "N/A","Analytical estimate from remaining task dates")
+                st.markdown("#### AI project summary")
+                st.caption("Writes a short plain-English summary from the numbers above. It only uses your uploaded schedule data.")
+                ai_key = f"ai_summary_{project_id}_{latest['upload_id']}"
+                if st.button("Generate AI summary", key="btn_ai_summary", type="primary"):
+                    with st.spinner("Reading your schedule..."):
+                        try:
+                            st.session_state[ai_key] = summarize_schedule(project, latest, m, enriched)
+                        except Exception as ex:
+                            st.error(f"AI summary failed: {ex}")
+                if st.session_state.get(ai_key):
+                    st.markdown(st.session_state[ai_key])
+                    st.caption("AI-generated from the uploaded schedule. Please check important points before sharing.")
                 st.markdown("#### Schedule activity register")
                 cols = [x for x in ["activity_id","wbs","activity_name","status","start","finish","actual_start","actual_finish","physical_pct","duration_pct","planned_pct","is_late","is_critical","total_float_days"] if x in enriched.columns]
                 st.dataframe(enriched[cols], use_container_width=True, hide_index=True)
