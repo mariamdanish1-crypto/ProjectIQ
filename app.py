@@ -1,9 +1,12 @@
 import streamlit as st
-from projectiq.database import init_db, list_projects, get_project, save_project, save_upload, latest_upload, load_activities, list_lessons, add_lesson, list_risks, add_risk, portfolio_summary
+import pandas as pd
+from projectiq.database import init_db, list_projects, get_project, save_project, save_upload, latest_upload, load_activities, list_lessons, add_lesson, list_risks, add_risk, portfolio_summary, delete_project, upload_history
 from projectiq.parsers import parse_schedule
 from projectiq.analytics import enrich_activities, project_metrics, portfolio_frame
 from projectiq.reports import build_excel_report
-from projectiq.ai import summarize_schedule
+from projectiq.ai import summarize_schedule, ask_schedule
+from projectiq.compare import compare_uploads
+from projectiq.pdf_report import build_project_pdf
 from projectiq.ui import apply_theme, kpi, section_title
 
 st.set_page_config(page_title="ProjectIQ | Project Intelligence", page_icon="◈", layout="wide", initial_sidebar_state="expanded")
@@ -57,11 +60,6 @@ if page == "Portfolio":
             "5. Progress, late and critical activities show in **Progress Monitoring**. Click **Generate AI summary** for a short written summary. This Portfolio page shows all your projects together.\n\n"
             "*Each project needs its own Project ID. Using the same ID again updates that project. Uploading a new schedule for the same project keeps the old ones in its history.*"
         )
-    import pandas as pd
-    pf = pd.DataFrame(projects)
-    for _col in ["project_id","project_name","category","department","status","manager"]:
-        if _col not in pf.columns:
-            pf[_col] = None
     if not pf.empty:
         import plotly.express as px
         st.markdown("#### Portfolio register")
@@ -128,6 +126,42 @@ elif page == "Project Repository":
                 st.write(f"**Approved budget:** {p.get('budget') if p.get('budget') is not None else 'Not available'}")
                 st.write(p.get("scope") or "No scope description recorded.")
                 st.caption(f"Created: {p.get('created_at','')}")
+                _st_list = ["Not Started","Ongoing","On Hold","Completed","Cancelled"]
+                _sg_list = ["Initiation","Planning","Engineering","Procurement","Construction","Commissioning","Handover","Closeout"]
+                _ix = lambda lst, v: lst.index(v) if v in lst else 0
+                _k = p["project_id"]
+                with st.form(f"edit_{_k}"):
+                    st.markdown("**Edit this project** (the Project ID cannot be changed)")
+                    x1,x2,x3 = st.columns(3)
+                    e_name = x1.text_input("Project name *", value=p.get("project_name") or "", key=f"e_name_{_k}")
+                    e_cat = x2.text_input("Category", value=p.get("category") or "", key=f"e_cat_{_k}")
+                    e_owner = x3.text_input("Owner / Client", value=p.get("owner") or "", key=f"e_owner_{_k}")
+                    y1,y2,y3 = st.columns(3)
+                    e_dept = y1.text_input("Department", value=p.get("department") or "", key=f"e_dept_{_k}")
+                    e_mgr = y2.text_input("Project manager", value=p.get("manager") or "", key=f"e_mgr_{_k}")
+                    e_budget = y3.number_input("Approved budget (optional)", min_value=0.0, step=1000.0, value=float(p.get("budget") or 0.0), key=f"e_bud_{_k}")
+                    z1,z2 = st.columns(2)
+                    e_status = z1.selectbox("Status", _st_list, index=_ix(_st_list, p.get("status")), key=f"e_status_{_k}")
+                    e_stage = z2.selectbox("Lifecycle stage", _sg_list, index=_ix(_sg_list, p.get("stage")), key=f"e_stage_{_k}")
+                    e_scope = st.text_area("Scope / description", value=p.get("scope") or "", key=f"e_scope_{_k}")
+                    if st.form_submit_button("Save changes", type="primary"):
+                        if not e_name.strip():
+                            st.error("Project name is required.")
+                        else:
+                            try:
+                                save_project(_k, e_name.strip(), e_cat, e_owner, e_dept, e_mgr, e_status, e_stage, e_budget or None, e_scope)
+                                st.rerun()
+                            except Exception as ex:
+                                st.error(f"Could not save changes: {ex}")
+                st.markdown("**Delete this project**")
+                _ok = st.checkbox("Yes, delete this project with all its schedules, risks and lessons. This cannot be undone.", key=f"cf_{_k}")
+                if st.button("Delete project", key=f"del_{_k}", disabled=not _ok):
+                    try:
+                        with st.spinner("Deleting..."):
+                            delete_project(_k)
+                        st.rerun()
+                    except Exception as ex:
+                        st.error(f"Could not delete project: {ex}")
     else:
         st.info("The repository is empty.")
 
@@ -178,6 +212,14 @@ elif page == "Progress Monitoring":
                 kpi(b,"PLANNED PROGRESS",f"{m['planned_progress']:.1f}%" if m["planned_progress"] is not None else "N/A","Baseline dates required")
                 kpi(c,"PROGRESS VARIANCE",f"{m['progress_variance']:+.1f} pp" if m["progress_variance"] is not None else "N/A","Actual minus planned")
                 kpi(d,"FORECAST FINISH",m["forecast_finish"] or "N/A","Analytical estimate from remaining task dates")
+                bf = enriched["baseline_finish_dt"].dropna().max() if "baseline_finish_dt" in enriched else None
+                ff = pd.to_datetime(m["forecast_finish"], errors="coerce") if m.get("forecast_finish") else None
+                slip = (ff - bf).days if (bf is not None and ff is not None and pd.notna(bf) and pd.notna(ff)) else None
+                m["baseline_finish"] = bf.strftime("%Y-%m-%d") if bf is not None and pd.notna(bf) else None
+                m["finish_slip_days"] = slip
+                e1,e2,e3,e4 = st.columns(4)
+                kpi(e1,"BASELINE FINISH",m["baseline_finish"] or "N/A","Original planned finish from the P6 file")
+                kpi(e2,"FINISH SLIP",(f"{slip:+d} days" if slip is not None else "N/A"),"Forecast finish minus baseline finish. Plus means later than planned")
                 st.markdown("#### AI project summary")
                 st.caption("Writes a short plain-English summary from the numbers above. It only uses your uploaded schedule data.")
                 ai_key = f"ai_summary_{project_id}_{latest['upload_id']}"
@@ -190,6 +232,61 @@ elif page == "Progress Monitoring":
                 if st.session_state.get(ai_key):
                     st.markdown(st.session_state[ai_key])
                     st.caption("AI-generated from the uploaded schedule. Please check important points before sharing.")
+                st.markdown("#### Ask your schedule")
+                st.caption("Type a question about this schedule. Examples: Which critical activities finish in the next 30 days? Which activities mention excavation? How many activities are late?")
+                qa_key = f"qa_{project_id}_{latest['upload_id']}"
+                with st.form("ask_form", clear_on_submit=True):
+                    question = st.text_input("Your question")
+                    asked = st.form_submit_button("Ask", type="primary")
+                if asked and question.strip():
+                    with st.spinner("Searching your schedule..."):
+                        try:
+                            answer = ask_schedule(question.strip(), project, latest, m, enriched)
+                            st.session_state.setdefault(qa_key, []).insert(0, (question.strip(), answer))
+                        except Exception as ex:
+                            st.error(f"Could not answer: {ex}")
+                for q_text, a_text in st.session_state.get(qa_key, [])[:5]:
+                    st.markdown(f"**Q: {q_text}**")
+                    st.markdown(a_text)
+                st.markdown("#### One-page PDF report")
+                st.caption("Click Generate AI summary first if you want the written summary included in the PDF.")
+                try:
+                    pdf_bytes = build_project_pdf(project, latest, m, enriched, st.session_state.get(ai_key))
+                    st.download_button("Download one-page PDF report", pdf_bytes, file_name=f"{project_id}_ProjectIQ_report.pdf", mime="application/pdf")
+                except Exception as ex:
+                    st.warning(f"PDF report is not available: {ex}")
+                st.markdown("#### Compare two schedule updates")
+                hist = [u for u in upload_history() if u["project_id"] == project_id]
+                if len(hist) < 2:
+                    st.info("Upload a second schedule update for this project, then you can compare it with the first one here.")
+                else:
+                    ulabels = {f"Update {u['upload_id']} · data date {u['data_date']} · {u['filename']}": u for u in hist}
+                    unames = list(ulabels)
+                    cc1, cc2 = st.columns(2)
+                    old_pick = cc1.selectbox("Older update", unames, index=min(1, len(unames)-1))
+                    new_pick = cc2.selectbox("Newer update", unames, index=0)
+                    cmp_key = f"cmp_{project_id}"
+                    if old_pick == new_pick:
+                        st.warning("Choose two different updates.")
+                    elif st.button("Compare these updates", key="btn_compare", type="primary"):
+                        with st.spinner("Comparing..."):
+                            try:
+                                uo, un = ulabels[old_pick], ulabels[new_pick]
+                                df_o = load_activities(project_id, uo["upload_id"])
+                                df_n = load_activities(project_id, un["upload_id"])
+                                st.session_state[cmp_key] = (old_pick, new_pick, *compare_uploads(df_o, uo["data_date"], df_n, un["data_date"]))
+                            except Exception as ex:
+                                st.error(f"Comparison failed: {ex}")
+                    res = st.session_state.get(cmp_key)
+                    if res and res[0] == old_pick and res[1] == new_pick:
+                        st.dataframe(res[2], use_container_width=True, hide_index=True)
+                        for note in res[4]:
+                            st.caption(note)
+                        st.markdown("**Activities that changed** (biggest finish-date moves first, up to 50)")
+                        if res[3].empty:
+                            st.info("No activity changes found between these two updates.")
+                        else:
+                            st.dataframe(res[3], use_container_width=True, hide_index=True)
                 st.markdown("#### Schedule activity register")
                 cols = [x for x in ["activity_id","wbs","activity_name","status","start","finish","actual_start","actual_finish","physical_pct","duration_pct","planned_pct","is_late","is_critical","total_float_days"] if x in enriched.columns]
                 st.dataframe(enriched[cols], use_container_width=True, hide_index=True)
@@ -276,10 +373,10 @@ elif page == "Reports & Data":
     st.markdown("---")
     st.markdown("#### Data governance")
     st.info("Each uploaded schedule is retained as a separate version with its original file bytes, filename, data date and parsed activity records. Re-uploading a schedule does not create a new project when the same Project ID is selected.")
-    st.markdown('''
+    st.markdown("""
     **Current import boundaries**
     - P6: XER text exports. XML exports are not yet supported.
     - Microsoft Project: XML / MSPDI exports. Native MPP files require conversion to XML first.
     - Schedule calculations depend on fields present in the source file.
     - Full CPM recalculation, resource loading, cost performance (EV/PV/AC), and automatic AI document extraction are planned extensions, not claimed as implemented.
-    ''')
+    """)
