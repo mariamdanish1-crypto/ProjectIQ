@@ -2,6 +2,7 @@
 Needs GROQ_API_KEY in Streamlit Secrets. Optional: GROQ_MODEL.
 The AI only receives numbers calculated from the uploaded schedule."""
 import os
+import re
 import requests
 import pandas as pd
 import streamlit as st
@@ -77,6 +78,8 @@ def build_facts(project, latest, metrics, enriched):
         "progress_variance_points": _round(metrics.get("progress_variance")),
         "progress_basis": metrics.get("progress_basis"),
         "forecast_finish": metrics.get("forecast_finish"),
+        "baseline_finish": metrics.get("baseline_finish"),
+        "finish_slip_days_vs_baseline": metrics.get("finish_slip_days"),
         "oldest_late_activities": _rows(late, 10),
         "critical_open_activities": _rows(crit, 10),
     }
@@ -128,3 +131,83 @@ def summarize_schedule(project, latest, metrics, enriched):
     if not text:
         raise RuntimeError("Groq returned an empty answer. Please click the button again.")
     return text
+
+
+# ---------------- Ask your schedule ----------------
+
+ASK_PROMPT = (
+    "You answer questions about ONE project schedule. Use ONLY the data given. "
+    "The activity lists are samples capped at a maximum number of rows, so say so if your answer may be incomplete. "
+    "Write dates as YYYY-MM-DD. Do not invent causes, costs or reasons. "
+    "If the data does not contain the answer, reply exactly: 'This is not available in the uploaded schedule data.' "
+    "Be short and clear: under 170 words, plain English, bullets only when listing activities."
+)
+
+_STOP = {"the", "and", "for", "are", "was", "were", "what", "which", "when", "where", "who", "how", "many", "much",
+         "any", "all", "that", "this", "with", "from", "have", "has", "will", "next", "show", "list", "give", "tell",
+         "about", "activities", "activity", "tasks", "task", "project", "schedule", "finish", "start", "days", "day",
+         "month", "week", "critical", "late", "does", "did", "than", "into", "there", "their", "them", "can", "you"}
+
+
+def _line(r):
+    def d(v):
+        try:
+            return pd.to_datetime(v).strftime("%Y-%m-%d")
+        except Exception:
+            return "?"
+    pct = _round(r.get("actual_pct"))
+    fl = _round(r.get("total_float_days"))
+    return (f"{r.get('activity_id')} | {str(r.get('activity_name'))[:70]} | start {d(r.get('start_dt', r.get('start')))} | "
+            f"finish {d(r.get('finish_dt', r.get('finish')))} | {pct}% done | float {fl} | "
+            f"critical {'Y' if r.get('is_critical') else 'N'} | late {'Y' if r.get('is_late') else 'N'}")
+
+
+def build_question_context(question, project, latest, metrics, enriched):
+    e = enriched
+    facts = build_facts(project, latest, metrics, e)
+    dd = pd.to_datetime(latest.get("data_date"), errors="coerce")
+    pct = pd.to_numeric(e["actual_pct"], errors="coerce").fillna(0) if "actual_pct" in e else pd.Series(0, index=e.index)
+    open_ = e[pct < 100]
+
+    parts = ["FACTS (JSON):\n" + str(facts)]
+
+    if pd.notna(dd) and "finish_dt" in e:
+        soon = open_[(open_["finish_dt"] >= dd) & (open_["finish_dt"] <= dd + pd.Timedelta(days=60))].sort_values("finish_dt")
+        parts.append(f"OPEN ACTIVITIES FINISHING IN THE 60 DAYS AFTER THE DATA DATE ({len(soon)} found, showing up to 25):\n" +
+                     "\n".join(_line(r) for _, r in soon.head(25).iterrows()))
+    if pd.notna(dd) and "start_dt" in e:
+        starting = e[(pct == 0) & (e["start_dt"] >= dd) & (e["start_dt"] <= dd + pd.Timedelta(days=30))].sort_values("start_dt")
+        parts.append(f"NOT-STARTED ACTIVITIES PLANNED TO START IN THE 30 DAYS AFTER THE DATA DATE ({len(starting)} found, showing up to 15):\n" +
+                     "\n".join(_line(r) for _, r in starting.head(15).iterrows()))
+
+    words = [w for w in re.findall(r"[A-Za-z0-9\-]{3,}", question.lower()) if w not in _STOP]
+    if words:
+        hay = (e.get("activity_name", pd.Series("", index=e.index)).astype(str) + " " +
+               e.get("activity_id", pd.Series("", index=e.index)).astype(str) + " " +
+               e.get("wbs", pd.Series("", index=e.index)).astype(str)).str.lower()
+        mask = pd.Series(False, index=e.index)
+        for w in words:
+            mask |= hay.str.contains(re.escape(w), na=False)
+        hit = e[mask]
+        parts.append(f"ACTIVITIES WHOSE NAME, ID OR WBS MATCHES THE QUESTION WORDS ({len(hit)} found, showing up to 25):\n" +
+                     "\n".join(_line(r) for _, r in hit.head(25).iterrows()))
+    return "\n\n".join(parts)
+
+
+def ask_schedule(question, project, latest, metrics, enriched):
+    key = _secret("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("GROQ_API_KEY is missing in Streamlit Secrets.")
+    model = _secret("GROQ_MODEL", DEFAULT_MODEL)
+    context = build_question_context(question, project, latest, metrics, enriched)
+    resp = requests.post(
+        GROQ_URL,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={"model": model, "temperature": 0.1, "max_tokens": 500,
+              "messages": [{"role": "system", "content": ASK_PROMPT},
+                           {"role": "user", "content": f"QUESTION: {question}\n\n{context}"}]},
+        timeout=60,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Groq returned {resp.status_code}: {resp.text[:300]}")
+    return resp.json()["choices"][0]["message"]["content"].strip()
