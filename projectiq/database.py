@@ -95,18 +95,30 @@ def _fetch_all(make_query):
 
 # ---------- projects ----------
 
-def save_project(pid, name, category, owner, dept, manager, status, stage, budget, scope):
+def save_project(pid, name, category="", owner="", dept="", manager="", status="", stage="", budget=None, scope="",
+                 actual_spend=None, status_override=None):
     now = _now()
     fields = {
         "project_name": name, "category": category, "owner": owner, "department": dept,
-        "manager": manager, "status": status, "stage": stage,
+        "manager": manager, "status": status or "", "stage": stage,
         "budget": _clean(budget), "scope": scope, "updated_at": now,
     }
+    extra = {"actual_spend": _clean(actual_spend), "status_override": status_override or ""}
     existing = get_project(pid)
-    if existing:
-        client().table("projects").update(fields).eq("project_id", pid).execute()
-    else:
-        client().table("projects").insert({"project_id": pid, "created_at": now, **fields}).execute()
+
+    def write(payload):
+        if existing:
+            client().table("projects").update(payload).eq("project_id", pid).execute()
+        else:
+            client().table("projects").insert({"project_id": pid, "created_at": now, **payload}).execute()
+
+    try:
+        write({**fields, **extra})
+    except Exception as ex:
+        if "actual_spend" in str(ex) or "status_override" in str(ex):
+            write(fields)          # the v2 SQL has not been run yet: save without the two new fields
+        else:
+            raise
 
 
 def list_projects():
@@ -116,19 +128,6 @@ def list_projects():
 def get_project(pid):
     data = client().table("projects").select("*").eq("project_id", pid).limit(1).execute().data
     return data[0] if data else None
-
-
-def delete_project(pid):
-    """Deletes a project with its risks, lessons, uploads and activities."""
-    c = client()
-    c.table("risks").delete().eq("project_id", pid).execute()
-    c.table("lessons").delete().eq("project_id", pid).execute()
-    c.table("uploads").delete().eq("project_id", pid).execute()   # activities are removed with their upload
-    try:
-        c.table("ai_outputs").delete().eq("project_id", pid).execute()
-    except Exception:
-        pass   # table may not exist yet
-    c.table("projects").delete().eq("project_id", pid).execute()
 
 
 # ---------- uploads and activities ----------
@@ -296,3 +295,70 @@ def latest_ai_output(pid, uid, kind):
     data = (client().table("ai_outputs").select("*").eq("project_id", pid).eq("upload_id", uid)
             .eq("kind", kind).order("output_id", desc=True).limit(1).execute().data)
     return data[0] if data else None
+
+
+# ---------- snapshots (uploads with their stored summary) ----------
+
+def _parse_meta(u):
+    try:
+        meta = json.loads(u.get("metadata") or "{}")
+    except Exception:
+        meta = {}
+    u["summary"] = meta.get("summary")
+    u["meta"] = meta
+    return u
+
+
+def list_snapshots(pid=None):
+    """All uploads (newest first) with their stored summary. No activity rows are loaded."""
+    def q():
+        x = client().table("uploads").select("upload_id,project_id,filename,source_type,data_date,note,uploaded_at,metadata")
+        if pid:
+            x = x.eq("project_id", pid)
+        return x.order("upload_id", desc=True)
+    return [_parse_meta(u) for u in _fetch_all(q)]
+
+
+def update_upload_meta(upload_id, meta):
+    client().table("uploads").update({"metadata": json.dumps(meta, default=str)}).eq("upload_id", upload_id).execute()
+
+
+def get_project_by_name(name):
+    key = str(name or "").strip().lower()
+    for p in list_projects():
+        if (p.get("project_name") or "").strip().lower() == key:
+            return p
+    return None
+
+
+def next_project_id():
+    used = {p["project_id"] for p in list_projects()}
+    n = len(used) + 1
+    while f"P{n:03d}" in used:
+        n += 1
+    return f"P{n:03d}"
+
+
+def delete_upload(upload_id):
+    """Deletes one snapshot and its activities. Activities go in small batches so it never times out."""
+    c = client()
+    while True:
+        ids = [r["row_id"] for r in (c.table("activities").select("row_id").eq("upload_id", upload_id).limit(500).execute().data or [])]
+        if not ids:
+            break
+        c.table("activities").delete().in_("row_id", ids).execute()
+    c.table("uploads").delete().eq("upload_id", upload_id).execute()
+
+
+def delete_project(pid):
+    """Deletes a project with all its snapshots, risks, lessons and saved AI outputs."""
+    c = client()
+    for u in _fetch_all(lambda: c.table("uploads").select("upload_id").eq("project_id", pid).order("upload_id")):
+        delete_upload(u["upload_id"])
+    c.table("risks").delete().eq("project_id", pid).execute()
+    c.table("lessons").delete().eq("project_id", pid).execute()
+    try:
+        c.table("ai_outputs").delete().eq("project_id", pid).execute()
+    except Exception:
+        pass   # table may not exist yet
+    c.table("projects").delete().eq("project_id", pid).execute()
