@@ -60,6 +60,7 @@ if page == "Portfolio":
             "5. Progress, late and critical activities show in **Progress Monitoring**. Click **Generate AI summary** for a short written summary. This Portfolio page shows all your projects together.\n\n"
             "*Each project needs its own Project ID. Using the same ID again updates that project. Uploading a new schedule for the same project keeps the old ones in its history.*"
         )
+    pf = portfolio_frame()
     if not pf.empty:
         import plotly.express as px
         st.markdown("#### Portfolio register")
