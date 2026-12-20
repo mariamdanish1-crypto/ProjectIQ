@@ -6,6 +6,7 @@ from projectiq.analytics import enrich_activities, project_metrics, portfolio_fr
 from projectiq.reports import build_excel_report
 from projectiq.ai import summarize_schedule, ask_schedule
 from projectiq.compare import compare_uploads
+from projectiq.charts import fig_scurve, fig_gauge, fig_status, fig_late, fig_workload
 from projectiq.pdf_report import build_project_pdf
 from projectiq.ui import apply_theme, kpi, section_title
 
@@ -221,6 +222,33 @@ elif page == "Progress Monitoring":
                 e1,e2,e3,e4 = st.columns(4)
                 kpi(e1,"BASELINE FINISH",m["baseline_finish"] or "N/A","Original planned finish from the P6 file")
                 kpi(e2,"FINISH SLIP",(f"{slip:+d} days" if slip is not None else "N/A"),"Forecast finish minus baseline finish. Plus means later than planned")
+                st.markdown("#### Progress charts")
+                try:
+                    _cfg = {"displayModeBar": False}
+                    _sc = fig_scurve(enriched, latest["data_date"])
+                    if _sc is not None:
+                        st.plotly_chart(_sc, use_container_width=True, config=_cfg)
+                        st.caption("Purple dashed line: the original baseline plan. Blue line: actual progress up to the data date. Orange dotted line: forecast from the current schedule dates. The two dots at the data date match the boxes above. The blue line before the data date is estimated from each activity's start and finish dates.")
+                    else:
+                        st.info("The S-curve needs baseline and start/finish dates in the schedule file.")
+                    ch1, ch2 = st.columns(2)
+                    _g = fig_gauge(m["actual_progress"], m["planned_progress"])
+                    if _g is not None:
+                        ch1.plotly_chart(_g, use_container_width=True, config=_cfg)
+                    _s = fig_status(enriched)
+                    if _s is not None:
+                        ch2.plotly_chart(_s, use_container_width=True, config=_cfg)
+                    ch3, ch4 = st.columns(2)
+                    _l = fig_late(enriched, latest["data_date"])
+                    if _l is not None:
+                        ch3.plotly_chart(_l, use_container_width=True, config=_cfg)
+                    else:
+                        ch3.success("No overdue activities at the data date.")
+                    _w = fig_workload(enriched)
+                    if _w is not None:
+                        ch4.plotly_chart(_w, use_container_width=True, config=_cfg)
+                except Exception as ex:
+                    st.warning(f"Charts are not available for this schedule: {ex}")
                 st.markdown("#### AI project summary")
                 st.caption("Writes a short plain-English summary from the numbers above. It only uses your uploaded schedule data.")
                 ai_key = f"ai_summary_{project_id}_{latest['upload_id']}"
