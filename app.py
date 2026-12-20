@@ -1,11 +1,14 @@
 import streamlit as st
 import pandas as pd
-from projectiq.database import init_db, list_projects, get_project, save_project, save_upload, latest_upload, load_activities, list_lessons, add_lesson, list_risks, add_risk, portfolio_summary, delete_project, upload_history
+from projectiq.database import init_db, list_projects, get_project, save_project, save_upload, latest_upload, load_activities, list_lessons, add_lesson, list_risks, add_risk, portfolio_summary, delete_project, upload_history, save_ai_output, update_ai_output, latest_ai_output
 from projectiq.parsers import parse_schedule
 from projectiq.analytics import enrich_activities, project_metrics, portfolio_frame
 from projectiq.reports import build_excel_report
 from projectiq.ai import summarize_schedule, ask_schedule
 from projectiq.compare import compare_uploads
+from projectiq.agent import Ctx, run_agent
+from datetime import date, timedelta
+import json
 from projectiq.charts import fig_scurve, fig_gauge, fig_status, fig_late, fig_workload
 from projectiq.pdf_report import build_project_pdf
 from projectiq.ui import apply_theme, kpi, section_title
@@ -21,7 +24,7 @@ with st.sidebar:
     st.markdown("# ◈ PROJECTIQ")
     st.caption("PROJECT INTELLIGENCE PLATFORM")
     st.markdown("---")
-    pages = ["Portfolio", "Project Repository", "Progress Monitoring", "Risk & Issues", "Lessons Learned", "Reports & Data"]
+    pages = ["Portfolio", "Project Repository", "Progress Monitoring", "Schedule Agent", "Risk & Issues", "Lessons Learned", "Reports & Data"]
     for p in pages:
         if st.button(p, key=f"nav_{p}", use_container_width=True,
                      type="primary" if st.session_state.page == p else "secondary"):
@@ -36,6 +39,7 @@ section_title("PROJECTIQ", {
     "Portfolio":"Executive Portfolio Intelligence",
     "Project Repository":"Central Project Repository",
     "Progress Monitoring":"Schedule & Progress Controls",
+    "Schedule Agent":"AI Schedule Agent: Review, Draft, Approve",
     "Risk & Issues":"Risk, Issue & Escalation Register",
     "Lessons Learned":"Organizational Project Intelligence",
     "Reports & Data":"Reporting & Data Governance"
@@ -252,14 +256,29 @@ elif page == "Progress Monitoring":
                 st.markdown("#### AI project summary")
                 st.caption("Writes a short plain-English summary from the numbers above. It only uses your uploaded schedule data.")
                 ai_key = f"ai_summary_{project_id}_{latest['upload_id']}"
+                if ai_key not in st.session_state:
+                    try:
+                        _saved = latest_ai_output(project_id, latest["upload_id"], "summary")
+                        if _saved:
+                            st.session_state[ai_key] = _saved["content"]
+                            st.session_state[ai_key + "_when"] = _saved["created_at"]
+                    except Exception:
+                        pass   # saving table not created yet
                 if st.button("Generate AI summary", key="btn_ai_summary", type="primary"):
                     with st.spinner("Reading your schedule..."):
                         try:
                             st.session_state[ai_key] = summarize_schedule(project, latest, m, enriched)
+                            st.session_state.pop(ai_key + "_when", None)
+                            try:
+                                save_ai_output(project_id, latest["upload_id"], "summary", st.session_state[ai_key])
+                            except Exception:
+                                st.caption("This summary was not saved. Run supabase_ai_outputs.sql in Supabase to keep summaries.")
                         except Exception as ex:
                             st.error(f"AI summary failed: {ex}")
                 if st.session_state.get(ai_key):
                     st.markdown(st.session_state[ai_key])
+                    if st.session_state.get(ai_key + "_when"):
+                        st.caption(f"Saved summary from {str(st.session_state[ai_key + '_when']).replace('T', ' ')} UTC. Click Generate AI summary for a fresh one.")
                     st.caption("AI-generated from the uploaded schedule. Please check important points before sharing.")
                 st.markdown("#### Ask your schedule")
                 st.caption("Type a question about this schedule. Examples: Which critical activities finish in the next 30 days? Which activities mention excavation? How many activities are late?")
@@ -325,6 +344,158 @@ elif page == "Progress Monitoring":
                 st.warning("No activity rows are stored for the latest upload.")
         else:
             st.info("No schedule has been uploaded for this project yet.")
+
+elif page == "Schedule Agent":
+    if not projects:
+        st.info("Register a project and upload a schedule first. The agent reviews an uploaded schedule.")
+    else:
+        ag_options = {f"{p['project_id']} — {p['project_name']}": p["project_id"] for p in projects}
+        ag_sel = st.selectbox("Select project", list(ag_options), key="agent_project")
+        ag_pid = ag_options[ag_sel]
+        ag_project = get_project(ag_pid)
+        ag_latest = latest_upload(ag_pid)
+        if not ag_latest:
+            st.info("This project has no schedule yet. Upload one in Progress Monitoring, then come back here.")
+            if st.button("Go to Progress Monitoring", type="primary", key="ag_goto_pm"):
+                st.session_state.page = "Progress Monitoring"
+                st.rerun()
+        else:
+            st.info("**What the Schedule Agent does**\n\nIt reviews the latest schedule by itself. It chooses which checks to run (late activities, critical path, negative float, upcoming finishes, comparison with the previous update), "
+                    "writes a findings report, and drafts risk and lesson records. **It never saves anything on its own. You approve every record first.**")
+            ctx_key = f"agent_ctx_{ag_pid}_{ag_latest['upload_id']}"
+            if ctx_key not in st.session_state:
+                with st.spinner("Loading the schedule..."):
+                    ag_acts = load_activities(ag_pid, ag_latest["upload_id"])
+                    ag_enr = enrich_activities(ag_acts, data_date=ag_latest["data_date"])
+                    ag_m = project_metrics(ag_enr, ag_latest["data_date"])
+                    ag_bf = ag_enr["baseline_finish_dt"].dropna().max() if "baseline_finish_dt" in ag_enr else None
+                    ag_ff = pd.to_datetime(ag_m["forecast_finish"], errors="coerce") if ag_m.get("forecast_finish") else None
+                    ag_m["baseline_finish"] = ag_bf.strftime("%Y-%m-%d") if ag_bf is not None and pd.notna(ag_bf) else None
+                    ag_m["finish_slip_days"] = (ag_ff - ag_bf).days if (ag_bf is not None and ag_ff is not None and pd.notna(ag_bf) and pd.notna(ag_ff)) else None
+                    st.session_state[ctx_key] = (ag_acts, ag_enr, ag_m)
+            ag_acts, ag_enr, ag_m = st.session_state[ctx_key]
+            ag_hist = [u for u in upload_history() if u["project_id"] == ag_pid and u["upload_id"] != ag_latest["upload_id"]]
+            ag_prev = ag_hist[0] if ag_hist else None
+            run_key = f"agent_run_{ag_pid}_{ag_latest['upload_id']}"
+            res = st.session_state.get(run_key)
+            if res is None:
+                try:
+                    _sv = latest_ai_output(ag_pid, ag_latest["upload_id"], "agent")
+                    if _sv:
+                        res = json.loads(_sv["content"])
+                        res["output_id"], res["saved_at"] = _sv["output_id"], _sv["created_at"]
+                        st.session_state[run_key] = res
+                except Exception:
+                    res = None   # saving table not created yet
+
+            def persist_run(r):
+                """Keeps the saved copy in step with the drafts' approve/reject status."""
+                try:
+                    if r.get("output_id"):
+                        update_ai_output(r["output_id"], {k: r[k] for k in ("report", "trace", "drafts", "mode")})
+                except Exception:
+                    pass
+
+            # workflow tracker
+            drafts_now = res["drafts"] if res else []
+            n_saved = sum(d["status"] == "saved" for d in drafts_now)
+            n_pending = sum(d["status"] == "pending" for d in drafts_now)
+            flow = [
+                ("1. Observe", "Schedule loaded", True),
+                ("2. Analyse", "Agent runs checks", bool(res)),
+                ("3. Report", "Findings written", bool(res)),
+                ("4. Draft", f"{len(drafts_now)} records drafted", bool(res) and len(drafts_now) > 0),
+                ("5. Approve", "You review", bool(res) and len(drafts_now) > 0 and n_pending == 0),
+                ("6. Save", f"{n_saved} saved to registers", n_saved > 0),
+            ]
+            fcols = st.columns(6)
+            for col, (name, sub, done) in zip(fcols, flow):
+                col.markdown(f"**{'✅' if done else '⬜'} {name}**  \n<span style='color:#91A5BE;font-size:.8rem'>{sub}</span>", unsafe_allow_html=True)
+            st.caption(f"Schedule: {ag_latest['filename']} · data date {ag_latest['data_date']} · "
+                       + (f"previous update found (data date {ag_prev['data_date']})" if ag_prev else "no previous update to compare"))
+
+            if st.button("Run Schedule Agent", type="primary", key="btn_run_agent"):
+                ag_ctx = Ctx(ag_project, ag_latest, ag_acts, ag_enr, ag_m, prev=ag_prev,
+                             loader=(lambda uid, _p=ag_pid: load_activities(_p, uid)))
+                with st.status("Schedule Agent is working...", expanded=True) as status:
+                    def on_step(entry):
+                        icon = {"tool": "🔧", "draft": "📝", "info": "🧭"}.get(entry["kind"], "•")
+                        st.write(f"{icon} **{entry['title']}**  \n{entry['detail']}")
+                    try:
+                        new_run = run_agent(ag_ctx, on_step=on_step)
+                        try:
+                            new_run["output_id"] = save_ai_output(ag_pid, ag_latest["upload_id"], "agent",
+                                                                  {k: new_run[k] for k in ("report", "trace", "drafts", "mode")})
+                        except Exception:
+                            st.caption("This run was not saved. Run supabase_ai_outputs.sql in Supabase to keep agent runs.")
+                        st.session_state[run_key] = new_run
+                        status.update(label="Agent finished", state="complete", expanded=False)
+                    except Exception as ex:
+                        status.update(label="Agent stopped", state="error")
+                        st.error(f"The agent could not finish: {ex}")
+                res = st.session_state.get(run_key)
+
+            if res:
+                if res.get("saved_at"):
+                    st.info(f"Showing the saved agent run from {str(res['saved_at']).replace('T', ' ')} UTC. Click **Run Schedule Agent** for a fresh review.")
+                if res["mode"] == "guided":
+                    st.caption("Guided mode: the model could not format tool calls this time, so the same checks ran in a fixed order.")
+                with st.expander(f"Agent activity log ({len(res['trace'])} steps)", expanded=False):
+                    for entry in res["trace"]:
+                        icon = {"tool": "🔧", "draft": "📝", "info": "🧭"}.get(entry["kind"], "•")
+                        st.markdown(f"{icon} **{entry['title']}**  \n{entry['detail']}")
+                st.markdown("#### Agent report")
+                st.markdown(res["report"] or "The agent returned no report.")
+                st.caption("AI-generated from the uploaded schedule. Check important points before sharing.")
+
+                st.markdown("#### Review and approve the drafted records")
+                if not res["drafts"]:
+                    st.info("The agent did not find evidence strong enough to draft a risk or a lesson.")
+                for i, dft in enumerate(res["drafts"]):
+                    with st.container(border=True):
+                        k = f"{run_key}_{i}"
+                        if dft["type"] == "risk":
+                            st.markdown(f"**Draft {dft['kind'].lower()}** · {dft['impact']} impact · {dft['probability']} probability")
+                            if dft["status"] == "pending":
+                                t_in = st.text_input("Title", value=dft["title"], key=f"t_{k}")
+                                d_in = st.text_area("Description", value=dft["description"], key=f"d_{k}")
+                                m_in = st.text_area("Mitigation / corrective action", value=dft["mitigation"], key=f"m_{k}")
+                                b1, b2 = st.columns(2)
+                                if b1.button("Approve and save to Risk & Issues", key=f"ap_{k}", type="primary"):
+                                    add_risk(ag_pid, t_in, d_in + f"\n\nSource: ProjectIQ Schedule Agent, schedule data date {ag_latest['data_date']}. Approved by a user.",
+                                             dft["kind"], dft["impact"], dft["probability"], "To be assigned", m_in, str(date.today() + timedelta(days=30)), "Open")
+                                    dft["status"] = "saved"
+                                    persist_run(res)
+                                    st.rerun()
+                                if b2.button("Reject", key=f"rj_{k}"):
+                                    dft["status"] = "rejected"
+                                    persist_run(res)
+                                    st.rerun()
+                            else:
+                                st.write(dft["title"])
+                        else:
+                            st.markdown(f"**Draft lesson** · {dft['category']}")
+                            if dft["status"] == "pending":
+                                i_in = st.text_area("Issue / lesson", value=dft["issue"], key=f"i_{k}")
+                                im_in = st.text_area("Impact", value=dft["impact"], key=f"im_{k}")
+                                r_in = st.text_area("Recommendation for future projects", value=dft["recommendation"], key=f"r_{k}")
+                                b1, b2 = st.columns(2)
+                                if b1.button("Approve and save to Lessons Learned", key=f"ap_{k}", type="primary"):
+                                    add_lesson(ag_pid, dft["category"], i_in, "", im_in, "", r_in,
+                                               f"ProjectIQ Schedule Agent review, schedule data date {ag_latest['data_date']}. Approved by a user.")
+                                    dft["status"] = "saved"
+                                    persist_run(res)
+                                    st.rerun()
+                                if b2.button("Reject", key=f"rj_{k}"):
+                                    dft["status"] = "rejected"
+                                    persist_run(res)
+                                    st.rerun()
+                            else:
+                                st.write(dft["issue"])
+                        if dft["status"] == "saved":
+                            st.success("Approved and saved to the register.")
+                        elif dft["status"] == "rejected":
+                            st.caption("Rejected. Nothing was saved.")
 
 elif page == "Risk & Issues":
     st.markdown("#### Register a risk or issue")
