@@ -118,6 +118,15 @@ def get_project(pid):
     return data[0] if data else None
 
 
+def delete_project(pid):
+    """Deletes a project with its risks, lessons, uploads and activities."""
+    c = client()
+    c.table("risks").delete().eq("project_id", pid).execute()
+    c.table("lessons").delete().eq("project_id", pid).execute()
+    c.table("uploads").delete().eq("project_id", pid).execute()   # activities are removed with their upload
+    c.table("projects").delete().eq("project_id", pid).execute()
+
+
 # ---------- uploads and activities ----------
 
 ACTIVITY_FIELDS = [
