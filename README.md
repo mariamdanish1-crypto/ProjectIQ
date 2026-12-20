@@ -1,90 +1,52 @@
 # ProjectIQ
 
-**Upload a Primavera P6 schedule and see, in seconds, where the project was planned to be, where it is, and where it is going.**
+**Upload a Primavera P6 or MS Project schedule and see where the project was planned to be, where it is, and where it is going. An AI agent reviews the schedule and drafts risks and lessons for your approval.**
 
-ProjectIQ is a project controls app. It reads a schedule export, calculates progress and delays, draws the charts a project manager needs, and uses AI to explain the numbers in plain English.
+## Pages
 
-## What it does
+| Page | What it does |
+|---|---|
+| Portfolio Dashboard | Totals, delayed projects, budget and spend, open risks, project table with progress bars, status mix |
+| Project Repository | One record per project, missing-field count, CSV download, delete a project |
+| Project Dashboard | Progress, planned, variance, late and critical counts, finish slip, S-curve, snapshot history, editable project record, delete data |
+| Compare | Projects side by side, or two schedule snapshots of one project |
+| Progress Monitoring | Filters (WBS, status, sub-WBS, activity codes, resources) and ten tabs: Executive Summary, Progress Analysis, WBS & Codes, Resources, Schedule Performance, Monthly Progress, Data Validation, Excel Reports, AI Insights, Methodology |
+| Schedule Agent | Agentic AI with a six-step workflow and human approval |
+| Risk & Issues | Register of risks and issues |
+| Lessons Learned | Lessons database linked to projects |
 
-**Portfolio**
-- Totals for ongoing, completed and not-started projects
-- Project register and status chart
-- Flags projects with late or critical activities
+## Schedule Agent (agentic AI + workflow)
+1. **Observe:** loads the latest schedule snapshot.
+2. **Analyse:** the AI chooses which tools to call (late activities, critical path, negative float, upcoming finishes, search, comparison with the previous snapshot) and keeps investigating from the results.
+3. **Report:** writes findings and recommended actions.
+4. **Draft:** drafts risk and lesson records, only from evidence returned by the tools.
+5. **Approve:** a person edits, approves or rejects every draft. The agent can never save anything by itself.
+6. **Save:** approved records go into Risk & Issues and Lessons Learned. Runs are saved, with a live activity log.
 
-**Project Repository**
-- Register, edit and delete projects (ID, name, category, owner, department, manager, status, stage, budget, scope)
+If the model cannot format a tool call, the app falls back to a guided mode that runs the same checks in a fixed order.
 
-**Progress Monitoring**
-- Upload a schedule file: Primavera P6 `.xer` or Microsoft Project `.xml`
-- Every upload is stored as a version, so project history is kept
-- Calculated automatically: weighted actual progress, planned progress, progress variance, forecast finish, baseline finish, finish slip in days
-- Charts: S-curve (baseline, actual, forecast), progress gauge, activity status, most overdue activities, open activities finishing per month
-- Late and critical activity lists, full activity table, CSV download
-- Compare two schedule updates of the same project
-
-**AI (Groq)**
-- AI project summary in plain English
-- Ask your schedule: type a question and get an answer from the uploaded data
-- The AI only receives numbers calculated from the schedule file. It is told not to invent causes, costs or risks.
-
-**Reports and records**
-- One-page PDF report per project
-- Excel portfolio report
-- Risk and issue register
-- Lessons learned database, linked to projects
+## Using it
+1. In the sidebar, upload a `.xer` or `.xml` file. Check the detected project name and data date, then click **Save snapshot**. A file with the same project name is added as a new snapshot and history is kept.
+2. Or click **Load demo** to create four clearly labelled DEMO projects. **Clear demo** removes them.
+3. Open Project Dashboard and Progress Monitoring. Use the filters and tabs.
+4. Open Schedule Agent and click **Run Schedule Agent**.
 
 ## Technology
+Streamlit, Supabase (PostgreSQL), Groq (tool-calling AI), Plotly, ReportLab, pandas.
 
-- Streamlit (app and screens)
-- Supabase / PostgreSQL (permanent storage)
-- Groq API (AI summary and questions)
-- Plotly (charts), ReportLab (PDF), pandas (calculations)
-
-## Run it yourself
-
-1. Install the requirements:
-   ```
-   pip install -r requirements.txt
-   ```
-2. In Supabase, open the SQL Editor and run `supabase_setup.sql` to create the tables.
-3. Create the file `.streamlit/secrets.toml` with your keys (never upload this file to GitHub):
+## Setup
+1. Supabase SQL Editor: run `supabase_setup.sql` (first time only), then `supabase_v2.sql`.
+2. Secrets (Streamlit Cloud: app Settings, Secrets; local: `.streamlit/secrets.toml`). Never put keys on GitHub:
    ```
    SUPABASE_URL = "https://your-project-id.supabase.co"
    SUPABASE_KEY = "your-supabase-publishable-key"
    GROQ_API_KEY = "your-groq-key"
    ```
-   On Streamlit Cloud, paste the same three lines in the app's **Settings → Secrets**.
-4. Start the app:
-   ```
-   streamlit run app.py
-   ```
-
-## How to use it
-
-1. **Project Repository:** save a project with a new Project ID.
-2. **Progress Monitoring:** choose the project, upload the `.xer` or `.xml` file, set the schedule data date, click **Analyse & save schedule**.
-3. Read the numbers and charts, click **Generate AI summary**, ask questions, download the PDF.
-4. Upload a later update of the same project and use **Compare two schedule updates**.
+3. `pip install -r requirements.txt`, then `streamlit run app.py`.
 
 ## Known limits
-
-- Accepts only `.xer` and `.xml` files (no PDF, Excel or native `.mpp` yet).
+- XER target dates are used as the baseline. An MS Project file can carry a real baseline.
+- One schedule file stores only today's progress, so the actual curve before the data date is estimated from actual dates. Upload updates over time for real history.
+- Resource and activity-code views need those tables in the XER file.
 - No login yet. Use demo data, not confidential data, on a public link.
-- The actual-progress line before the data date is estimated from activity start and finish dates, because a schedule file only stores the current progress.
-- AI-written text restates the calculated numbers and should be checked before it is shared.
-
-## Project files
-
-| File | Purpose |
-|---|---|
-| `app.py` | Screens and navigation |
-| `projectiq/database.py` | Supabase storage |
-| `projectiq/parsers.py` | Reads XER and XML files |
-| `projectiq/analytics.py` | Progress, late and critical calculations |
-| `projectiq/charts.py` | S-curve and other charts |
-| `projectiq/ai.py` | Groq summary and questions |
-| `projectiq/compare.py` | Compare two updates |
-| `projectiq/pdf_report.py` | One-page PDF report |
-| `projectiq/reports.py` | Excel report |
-| `projectiq/ui.py` | Colors and layout (CSS) |
-| `supabase_setup.sql` | Creates the database tables |
+- AI text restates calculated numbers and should be checked before it is shared.
