@@ -124,6 +124,10 @@ def delete_project(pid):
     c.table("risks").delete().eq("project_id", pid).execute()
     c.table("lessons").delete().eq("project_id", pid).execute()
     c.table("uploads").delete().eq("project_id", pid).execute()   # activities are removed with their upload
+    try:
+        c.table("ai_outputs").delete().eq("project_id", pid).execute()
+    except Exception:
+        pass   # table may not exist yet
     c.table("projects").delete().eq("project_id", pid).execute()
 
 
@@ -268,3 +272,27 @@ def portfolio_frame():
         "category": p["category"], "department": p["department"],
         "status": p["status"], "manager": p["manager"],
     } for p in list_projects()])
+
+
+# ---------- saved AI outputs (summary and agent runs) ----------
+
+def save_ai_output(pid, uid, kind, content):
+    res = client().table("ai_outputs").insert({
+        "project_id": pid, "upload_id": uid, "kind": kind,
+        "content": content if isinstance(content, str) else json.dumps(content, default=str),
+        "created_at": _now(),
+    }).execute()
+    return res.data[0]["output_id"]
+
+
+def update_ai_output(output_id, content):
+    client().table("ai_outputs").update(
+        {"content": content if isinstance(content, str) else json.dumps(content, default=str)}
+    ).eq("output_id", output_id).execute()
+
+
+def latest_ai_output(pid, uid, kind):
+    """Most recent saved output of this kind for this schedule, or None."""
+    data = (client().table("ai_outputs").select("*").eq("project_id", pid).eq("upload_id", uid)
+            .eq("kind", kind).order("output_id", desc=True).limit(1).execute().data)
+    return data[0] if data else None
